@@ -1,6 +1,18 @@
 # Changelog
 
-## 0.1.0 - Unreleased
+## 1.0
+
+- Code baseline: commit `f02092c63e6b6fb56cb7f07b56dd9c8fd8aa3ea9`, published
+  on 2026-11-10.
+- Version designation: 2026-11-23. Updated `pyproject.toml`, `README.md` and
+  this changelog to identify that existing baseline as version `1.0`.
+- No conversion code, evaluation logic, test maps or generated results changed
+  in this version-designation commit. Subsequent local research changes are
+  not included.
+- Preserved the earlier `0.1.0` history and known limitations; assigning this
+  version identifier does not change the earlier publication history.
+
+## 0.1.0 - Previous Version
 
 - Established the public Python API and command-line interface for six vector-map workflows.
 - Added a seventh Lanelet2 -> Raster route with semantic/occupancy GeoTIFFs,

@@ -1,7 +1,7 @@
 # AutoMapConverter
 
 [![CI](https://github.com/Zhangjiaxinn/AutoMapConverter/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Zhangjiaxinn/AutoMapConverter/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.1.0-2f6fbb)](#development-status)
+[![Version](https://img.shields.io/badge/version-1.0-2f6fbb)](#development-status)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11-3776ab?logo=python&logoColor=white)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux-fcc624?logo=linux&logoColor=black)](docs/runtime.md)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-d95f2d)](LICENSE.txt)
@@ -20,12 +20,22 @@ reproducible regression execution.
 
 ## Development Status
 
-AutoMapConverter `0.1.0` is the initial public release, supporting seven
-map-conversion workflows through unified Python/CLI interfaces and structured
-diagnostics.
+AutoMapConverter `1.0` identifies the conversion-code baseline published in
+commit [`f02092c`](https://github.com/Zhangjiaxinn/AutoMapConverter/commit/f02092c63e6b6fb56cb7f07b56dd9c8fd8aa3ea9)
+on 2026-11-10. It supports seven map-conversion workflows through unified
+Python/CLI interfaces and structured diagnostics.
+
+The `1.0` version identifier was assigned on 2026-11-23 without changing that
+baseline's conversion code. Subsequent local research changes are not included
+in this version. Known conversion limitations remain documented in the
+diagnostics and test reports.
 
 ### Repository Timeline
 
+- [x] **2026-11-23:** Assigned version `1.0` to the public 2026-11-10 code
+  baseline; updated package metadata and version documentation only.
+- [x] **2026-11-10:** Published the conversion-code baseline now designated
+  `1.0` (`f02092c`).
 - [x] **2026-09:** Released AutoMapConverter `0.1.0` with six vector conversion
   routes, Lanelet2 semantic rasterization, unified Python/CLI interfaces,
   structured diagnostics, Docker runtime and regression CI.
