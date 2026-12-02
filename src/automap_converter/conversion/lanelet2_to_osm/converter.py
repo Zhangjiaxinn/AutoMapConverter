@@ -5,6 +5,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from automap_converter.core.traceability import horizontal_crs
 from automap_converter.formats.lanelet2.map import (
     Multipolygon,
     Node as Lanelet2Node,
@@ -290,7 +291,9 @@ class Lanelet2OSMConverter:
         )
 
         from .native_roads import export_native_roads
-        export_native_roads(self)
+        from .current_roads import export_current_corridors
+        if not export_current_corridors(self):
+            export_native_roads(self)
         self._convert_selected_multipolygon_features()
         return self._out
     
@@ -1109,7 +1112,9 @@ class Lanelet2OSMConverter:
             from pyproj import Transformer
             from automap_converter.core.config.general_config import general_config
             crs = frame.get("crs") or frame.get("encoding_crs") or general_config.proj_string_cr
-            lon, lat = Transformer.from_crs(crs, "EPSG:4326", always_xy=True).transform(*xy)
+            lon, lat = Transformer.from_crs(
+                horizontal_crs(crs), "EPSG:4326", always_xy=True, allow_ballpark=False
+            ).transform(*xy, errcheck=True)
             return lat, lon
         if self._xy_origin_lat is None or self._xy_origin_lon is None:
             self._xy_origin_lat = 0.0

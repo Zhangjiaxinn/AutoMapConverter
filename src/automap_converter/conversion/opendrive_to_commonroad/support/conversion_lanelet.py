@@ -158,7 +158,7 @@ class ConversionLanelet(Lanelet):
             self._lanelet_type = {LaneletType.SHOULDER}.union(self._default_lanelet_type)
         elif value == "biking":
             self._lanelet_type = {LaneletType.BICYCLE_LANE}
-        elif value == "driving":
+        elif value in {"driving", "bidirectional"}:
             self._lanelet_type = {LaneletType(self._driving_default_lanelet_type)}
         else:
             logging.warning("ConversionLanelet::lanelet_type: Unknown lane type: {}".format(value))

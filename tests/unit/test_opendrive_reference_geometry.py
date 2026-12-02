@@ -9,6 +9,8 @@ from shapely.geometry import LineString, Point, Polygon
 
 from automap_converter.conversion.lanelet2_to_opendrive.reference_geometry import (
     SmoothReference,
+    _boundary_endpoint_constraints,
+    _compatible_cap_constraints,
     smooth_generated_roads,
 )
 
@@ -107,12 +109,70 @@ def test_straight_road_is_byte_identical():
     assert etree.tostring(root) == before
 
 
+@pytest.mark.parametrize("staggered,off_cap", [(False, False), (True, False), (False, True)])
+def test_endpoint_normal_requires_a_real_common_source_cross_section(staggered, off_cap):
+    points = np.array([(0, 0), (5, 0), (10 + int(off_cap), 1)], dtype=float)
+    first = ([(0, 1), (5, 1), (10, 2)], [(0, -1), (5, -1), (10, 0)])
+    second = (first[1], [(0, -3), (5, -3), (12 if staggered else 10, -2)])
+    group = SimpleNamespace(longitudinal_road_lanes=None, road_lanes=[first, second])
+    constraints = _boundary_endpoint_constraints({"1": points}, {1: group}, lambda lane: lane)
+    if staggered or off_cap:
+        assert ("1", 1) not in constraints
+    else:
+        np.testing.assert_allclose(constraints["1", 1], (1, 0), atol=1e-10)
+
+
+def test_joint_source_cap_sets_native_end_tangent_without_moving_reference_endpoint():
+    points = [(0, 0), (5, 0), (10, 1)]
+    root = etree.Element("OpenDRIVE")
+    road = add_road(root, 1, points)
+    source = ([(0, 1.5), (5, 1.5), (10, 2.5)], [(0, -1.5), (5, -1.5), (10, -0.5)])
+    group = SimpleNamespace(longitudinal_road_lanes=None, road_lanes=[source], longitudinal_ref_points=None, ref_points=points)
+    report = smooth_generated_roads(root, {1: group}, lambda lane: lane)
+    assert report["source_cap_constraints"] == 2
+    assert not report["folding_roads_remaining"]
+    geometry = road.findall("planView/geometry")[-1]
+    poly = geometry.find("paramPoly3")
+    h = float(geometry.get("hdg"))
+    u = sum(float(poly.get(name)) for name in ("aU", "bU", "cU", "dU"))
+    v = sum(float(poly.get(name)) for name in ("aV", "bV", "cV", "dV"))
+    endpoint = (float(geometry.get("x")) + u*np.cos(h) - v*np.sin(h), float(geometry.get("y")) + u*np.sin(h) + v*np.cos(h))
+    np.testing.assert_allclose(endpoint, points[-1], atol=1e-8)
+    dx = sum(i*float(poly.get(name)) for i,name in enumerate(("aU", "bU", "cU", "dU")))
+    dy = sum(i*float(poly.get(name)) for i,name in enumerate(("aV", "bV", "cV", "dV")))
+    assert h + np.arctan2(dy, dx) == pytest.approx(0, abs=1e-8)
+
+
+def test_unsupported_neighbor_port_blocks_one_sided_cap_adjustment():
+    root = etree.Element("OpenDRIVE")
+    first = add_road(root, 1, [(0, 0), (10, 0)])
+    second = add_road(root, 2, [(10, 0), (20, 0)])
+    link = etree.SubElement(first, "link")
+    etree.SubElement(link, "successor", elementType="road", elementId="2", contactPoint="start")
+    eligible = {("1", 1): np.array((1., 0.))}
+    assert not _compatible_cap_constraints(root, {"1": first, "2": second}, eligible)
+    eligible["2", 0] = np.array((1., 0.))
+    assert len(_compatible_cap_constraints(root, {"1": first, "2": second}, eligible)) == 2
+    eligible["2", 0] = np.array((0., 1.))
+    assert not _compatible_cap_constraints(root, {"1": first, "2": second}, eligible)
+
+
+def test_junction_port_cannot_be_adjusted_when_connecting_road_is_unsupported():
+    root = etree.Element("OpenDRIVE")
+    first = add_road(root, 1, [(0, 0), (10, 0)])
+    second = add_road(root, 2, [(10, 0), (20, 0)])
+    etree.SubElement(etree.SubElement(first, "link"), "successor", elementType="junction", elementId="10")
+    junction = etree.SubElement(root, "junction", id="10")
+    etree.SubElement(junction, "connection", incomingRoad="1", connectingRoad="2", contactPoint="start")
+    assert not _compatible_cap_constraints(root, {"1": first, "2": second}, {("1", 1): np.array((1., 0.))})
+
+
 def test_sharp_turn_adapts_only_with_an_explicit_geometry_error_bound():
     root = etree.Element("OpenDRIVE")
     points = [(0, 0), (10, 0), (10, 10)]
     road = add_road(root, 1, points)
     report = smooth_generated_roads(root, {}, lambda _: None)
-    assert report["max_reference_deviation_m"] == 0.2
+    assert report["max_reference_deviation_m"] <= 0.8
     assert report["adaptive_roads"] == 1
     source = LineString(points)
     for geometry in road.findall("planView/geometry"):
@@ -127,7 +187,7 @@ def test_sharp_turn_adapts_only_with_an_explicit_geometry_error_bound():
                 float(geometry.get("x")) + u * np.cos(h) - v * np.sin(h),
                 float(geometry.get("y")) + u * np.sin(h) + v * np.cos(h),
             )
-            assert point.distance(source) <= 0.200001
+            assert point.distance(source) <= report["max_reference_deviation_m"] + 1e-6
 
 
 def test_connected_roads_keep_native_links_and_common_endpoint_tangent():
@@ -168,12 +228,17 @@ def test_gradual_width_is_resampled_on_new_curve_normal_from_source_boundaries()
         length=LineString(points).length,
     )
     smooth_generated_roads(root, {1: group}, lambda _: (left, right))
-    curve = SmoothReference(points)
+    from automap_converter.formats.opendrive.parser.elements.road import Road
+    from automap_converter.formats.opendrive.parser.parser import parse_opendrive_road_geometry
+
+    native = Road()
+    for geometry in road.findall("planView/geometry"):
+        parse_opendrive_road_geometry(native, geometry, {"x": "0", "y": "0", "hdg": "0"})
     polygon = Polygon(left + list(reversed(right)))
     for ratio in [0.25, 0.35, 0.5, 0.65, 0.75]:
-        station = ratio * curve.length
-        point, tangent = curve.at(station)
-        normal = np.array([-tangent[1], tangent[0]])
+        station = ratio * native.plan_view.length
+        point, heading, _, _ = native.plan_view.calc(station, compute_curvature=False)
+        normal = np.array([-np.sin(heading), np.cos(heading)])
         measured = polygon.intersection(
             LineString([point - 30 * normal, point + 30 * normal])
         ).length

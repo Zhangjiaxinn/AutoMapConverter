@@ -2,4 +2,5 @@
 
 # Projected metric coordinates for processing local road-network geometry.
 PSEUDO_MERCATOR = "EPSG:3857"
-LANELET2_DEFAULT_CRS = "ETRF89"
+# OSM node latitude/longitude are WGS84, independent of the processing CRS.
+LANELET2_DEFAULT_CRS = "EPSG:4326"

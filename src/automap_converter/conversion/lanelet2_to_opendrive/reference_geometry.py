@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import copy
 import math
 from dataclasses import dataclass
@@ -32,8 +33,8 @@ def _unit(vector):
     return np.asarray(vector, dtype=float) / length
 
 
-def _rounded_supports(points, directions, lengths, tangents, max_error):
-    knots = np.r_[0.0, np.cumsum(lengths)]
+def _rounded_supports(points, directions, lengths, tangents, max_error, knots=None):
+    knots = np.r_[0.0, np.cumsum(lengths)] if knots is None else knots
     rows = [(0.0, points[0], tangents[0])]
     for index in range(1, len(points) - 1):
         incoming, outgoing = directions[index - 1 : index + 1]
@@ -44,8 +45,8 @@ def _rounded_supports(points, directions, lengths, tangents, max_error):
         cut = min(0.45 * min(lengths[index - 1 : index + 1]), 2 * max_error / sine_half)
         rows.extend(
             [
-                (knots[index] - cut, points[index] - cut * incoming, incoming),
-                (knots[index] + cut, points[index] + cut * outgoing, outgoing),
+                (knots[index] - cut / lengths[index - 1] * (knots[index] - knots[index - 1]), points[index] - cut * incoming, incoming),
+                (knots[index] + cut / lengths[index] * (knots[index + 1] - knots[index]), points[index] + cut * outgoing, outgoing),
             ]
         )
     rows.append((knots[-1], points[-1], tangents[-1]))
@@ -81,6 +82,19 @@ class SmoothReference:
         points = points[keep]
         if len(points) < 2:
             raise ValueError("Reference line needs two distinct points")
+        source_stations = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
+        support_stations = source_stations
+        rounding_error = max_error
+        if round_corners and max_error > .2:
+            simplified = np.asarray(LineString(points).simplify(max_error / 4).coords)
+            indices, cursor = [], 0
+            for point in simplified:
+                while not np.array_equal(points[cursor], point):
+                    cursor += 1
+                indices.append(cursor)
+            points = simplified
+            support_stations = source_stations[indices]
+            rounding_error = .75 * max_error
         delta = np.diff(points, axis=0)
         lengths = np.linalg.norm(delta, axis=1)
         directions = delta / lengths[:, None]
@@ -114,11 +128,11 @@ class SmoothReference:
             stations.append(station)
         if round_corners:
             vertices, derivatives, stations = _rounded_supports(
-                points, directions, lengths, tangents, max_error
+                points, directions, lengths, tangents, rounding_error, support_stations
             )
         self.points = np.asarray(vertices)
         self.old_stations = np.asarray(stations)
-        self.old_length = float(station)
+        self.old_length = float(source_stations[-1])
         spline = CubicHermiteSpline(self.old_stations, self.points, derivatives)
         sizes = np.diff(self.old_stations)
         self.coefficients = np.moveaxis(spline.c, 1, 0).copy()
@@ -258,21 +272,81 @@ class SmoothReference:
                 )
 
 
+def _compile_records(records, key):
+    if not records:
+        return None
+    starts = [float(r[key]) for r in records]
+    coeffs = [
+        (
+            float(r.get("a", 0)),
+            float(r.get("b", 0)),
+            float(r.get("c", 0)),
+            float(r.get("d", 0)),
+        )
+        for r in records
+    ]
+    return starts, coeffs
+
+
+def _eval_compiled(compiled, station):
+    if compiled is None:
+        return 0.0
+    starts, coeffs = compiled
+    index = bisect.bisect_right(starts, station) - 1
+    if index < 0:
+        index = 0
+    ds = station - starts[index]
+    a, b, c, d = coeffs[index]
+    return a + ds * (b + ds * (c + ds * d))
+
+
 def _value(records, station, key):
     if not records:
         return 0.0
-    index = max(0, np.searchsorted([float(r[key]) for r in records], station, side="right") - 1)
-    record = records[index]
-    ds = station - float(record[key])
-    return sum(
-        float(record.get(name, 0)) * ds**power for power, name in enumerate(("a", "b", "c", "d"))
-    )
+    return _eval_compiled(_compile_records(records, key), station)
+
+
+def _simplify_piecewise_linear(stations, values, tol: float = 0.002):
+    """Simplify 1D piecewise-linear (station, value) samples via exact vertical-error RDP."""
+    n = len(stations)
+    if n <= 2:
+        return list(stations), list(values)
+    keep = [False] * n
+    keep[0] = True
+    keep[-1] = True
+    stack = [(0, n - 1)]
+    while stack:
+        lo, hi = stack.pop()
+        if hi - lo <= 1:
+            continue
+        s0, s1 = stations[lo], stations[hi]
+        v0, v1 = values[lo], values[hi]
+        ds = s1 - s0
+        max_err = -1.0
+        best_idx = -1
+        for k in range(lo + 1, hi):
+            t = (stations[k] - s0) / ds if ds > 1e-12 else 0.0
+            interp = v0 + t * (v1 - v0)
+            err = abs(values[k] - interp)
+            if err > max_err:
+                max_err = err
+                best_idx = k
+        if max_err > tol and best_idx != -1:
+            keep[best_idx] = True
+            stack.append((lo, best_idx))
+            stack.append((best_idx, hi))
+    s_out = [stations[i] for i in range(n) if keep[i]]
+    v_out = [values[i] for i in range(n) if keep[i]]
+    return s_out, v_out
 
 
 def _linear_records(parent, tag, stations, values, key, origin=0.0):
     for child in list(parent.findall(tag)):
         parent.remove(child)
-    for index, (start, end) in enumerate(pairwise(stations)):
+    s_list, v_list = _simplify_piecewise_linear(
+        [float(s) for s in stations], [float(v) for v in values], tol=0.002
+    )
+    for index, (start, end) in enumerate(pairwise(s_list)):
         if end - start <= 1e-9:
             continue
         etree.SubElement(
@@ -280,8 +354,8 @@ def _linear_records(parent, tag, stations, values, key, origin=0.0):
             tag,
             **{
                 key: f"{start - origin:.12f}",
-                "a": f"{values[index]:.12g}",
-                "b": f"{(values[index + 1] - values[index]) / (end - start):.12g}",
+                "a": f"{v_list[index]:.12g}",
+                "b": f"{(v_list[index + 1] - v_list[index]) / (end - start):.12g}",
                 "c": "0",
                 "d": "0",
             },
@@ -304,19 +378,40 @@ def _native_section(parts, old_station, point, tangent):
             continue
         left = _hit(part.left, normal, point, tangent)
         right = _hit(part.right, normal, point, tangent)
-        if left is not None and right is not None and left - right > 1e-6:
+        if left is not None and right is not None and left - right >= -1e-6:
+            if left < right:
+                mid = 0.5 * (left + right)
+                left = right = mid
             candidates.append((abs((left + right) / 2), left, right))
     return min(candidates)[1:] if candidates else None
+
+
+def strip_cell_quality(left, right, tangents):
+    """Check oriented cells and local progress, not a global compass direction."""
+    left, right, tangents = [np.asarray(values, dtype=float) for values in (left, right, tangents)]
+    forward = tangents[:-1] + tangents[1:]
+    forward /= np.maximum(np.linalg.norm(forward, axis=1)[:, None], 1e-12)
+    dl, dr = np.diff(left, axis=0), np.diff(right, axis=0)
+    cross = lambda a, b: a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]
+    first = cross(right[:-1] - left[:-1], left[1:] - left[:-1]) / 2
+    second = cross(right[1:] - right[:-1], left[1:] - right[:-1]) / 2
+    backward = (np.sum(dl * forward, axis=1) < -1e-8) | (
+        np.sum(dr * forward, axis=1) < -1e-8
+    )
+    negative = np.maximum(-first, 0) + np.maximum(-second, 0)
+    return float(negative.sum()), int(np.count_nonzero(backward | (negative > 1e-9)))
 
 
 def _rebuild_lanes(road, curve, boundary_parts):
     lanes = road.find("lanes")
     offsets = [dict(e.attrib) for e in lanes.findall("laneOffset")]
+    compiled_offsets = _compile_records(offsets, "s")
     sections = lanes.findall("laneSection")
     starts = [float(s.get("s")) for s in sections]
     fallback = 0
     inverted_area = 0.0
     offset_samples = {}
+    bad_cells = 0
     for index, section in enumerate(sections):
         old_start = starts[index]
         old_end = starts[index + 1] if index + 1 < len(starts) else curve.old_length
@@ -324,7 +419,10 @@ def _rebuild_lanes(road, curve, boundary_parts):
         section.set("s", f"{start:.12f}")
         native_lanes = section.findall("right/lane")
         native_lanes.sort(key=lambda lane: -int(lane.get("id")))
+        lane_ids = [int(lane.get("id")) for lane in native_lanes]
+        lane_parts = [boundary_parts.get(lid, []) for lid in lane_ids]
         original = [[dict(w.attrib) for w in lane.findall("width")] for lane in native_lanes]
+        compiled_original = [_compile_records(records, "sOffset") for records in original]
         grid = set(np.linspace(start, end, max(2, math.ceil((end - start) / 0.5) + 1)))
         grid.update(float(s) for s in curve.stations if start < s < end)
         for records in original:
@@ -336,25 +434,28 @@ def _rebuild_lanes(road, curve, boundary_parts):
         cache = {}
 
         def sample(
-            station, cache=cache, native_lanes=native_lanes, original=original, old_start=old_start
+            station,
+            cache=cache,
+            lane_ids=lane_ids,
+            lane_parts=lane_parts,
+            compiled_original=compiled_original,
+            old_start=old_start,
         ):
             nonlocal fallback
             if station in cache:
                 return cache[station]
             point, tangent = curve.at(station)
             old_station = curve.new_to_old(station)
-            values = [_value(offsets, old_station, "s")]
-            for lane, records in zip(native_lanes, original):
-                measured = _native_section(
-                    boundary_parts.get(int(lane.get("id")), []), old_station, point, tangent
-                )
+            values = [_eval_compiled(compiled_offsets, old_station)]
+            for lid, parts, comp_rec in zip(lane_ids, lane_parts, compiled_original):
+                measured = _native_section(parts, old_station, point, tangent)
                 if measured is None:
                     fallback += 1
-                    width = _value(records, old_station - old_start, "sOffset")
+                    width = _eval_compiled(comp_rec, old_station - old_start)
                 else:
                     left, right = measured
                     width = left - right
-                    if int(lane.get("id")) == -1:
+                    if lid == -1:
                         values[0] = left
                 values.append(width)
             cache[station] = np.asarray(values)
@@ -391,6 +492,16 @@ def _rebuild_lanes(road, curve, boundary_parts):
                 inner = outer
             negative_sections.append(max(0.0, area))
         inverted_area += float(trapezoid(negative_sections, stations))
+        points, tangents = zip(*(curve.at(s) for s in stations))
+        points, tangents = np.asarray(points), np.asarray(tangents)
+        normals = np.column_stack((-tangents[:, 1], tangents[:, 0]))
+        lateral = values[:, 0].copy()
+        for column in range(1, values.shape[1]):
+            inner = points + lateral[:, None] * normals
+            lateral -= values[:, column]
+            outer = points + lateral[:, None] * normals
+            _, cells = strip_cell_quality(inner, outer, tangents)
+            bad_cells += cells
         offset_samples.update(zip(stations, values[:, 0]))
         for lane_index, lane in enumerate(native_lanes):
             _linear_records(lane, "width", stations, values[:, lane_index + 1], "sOffset", start)
@@ -403,7 +514,7 @@ def _rebuild_lanes(road, curve, boundary_parts):
                     )
     stations = sorted(offset_samples)
     _linear_records(lanes, "laneOffset", stations, [offset_samples[s] for s in stations], "s")
-    return fallback, inverted_area
+    return fallback, inverted_area, bad_cells
 
 
 def _remap_anchors(road, curve, original_points):
@@ -507,6 +618,82 @@ def _endpoint_constraints(roads, vertices):
     return constraints
 
 
+def _boundary_endpoint_constraints(vertices, groups, boundaries):
+    """Use an actual common source cap only when the road frame lies on it.
+
+    Staggered lane ends cannot be represented by one normal section. Do not
+    project or stretch those unrelated ends onto an invented shared port.
+    """
+    constraints = {}
+    for key, points in vertices.items():
+        group = groups.get(int(key))
+        if group is None:
+            continue
+        sections = group.longitudinal_road_lanes or [group.road_lanes]
+        for end in (0, 1):
+            caps = []
+            for lane in sections[-1 if end else 0]:
+                left, right = boundaries(lane)
+                if len(left) < 2 or len(right) < 2:
+                    break
+                caps.append(np.asarray([left[-1 if end else 0], right[-1 if end else 0]]))
+            else:
+                if not caps:
+                    continue
+                cross = caps[0][0] - caps[0][1]
+                if np.linalg.norm(cross) < 0.1:
+                    continue
+                cross = _unit(cross)
+                tangent = np.array([cross[1], -cross[0]])
+                reference = points[-1 if end else 0]
+                delta = points[-1] - points[-2] if end else points[1] - points[0]
+                if np.dot(tangent, delta) < 0:
+                    tangent = -tangent
+                residual = np.concatenate(caps + [reference[None, :]]) - caps[0][0]
+                if (
+                    np.max(abs(residual @ tangent)) <= 0.01
+                    and np.dot(tangent, _unit(delta)) > math.cos(math.radians(45))
+                ):
+                    constraints[key, end] = tangent
+    return constraints
+
+
+def _compatible_cap_constraints(root, roads, constraints):
+    """Never adjust just one side of an unsupported or skew linked port."""
+    pairs = set()
+    for key, road in roads.items():
+        for role, own_end in (("predecessor", 0), ("successor", 1)):
+            link = road.find(f"link/{role}")
+            if link is not None and link.get("elementType") == "road":
+                other = link.get("elementId")
+                if other in roads and link.get("contactPoint") in {"start", "end"}:
+                    pairs.add(((key, own_end), (other, int(link.get("contactPoint") == "end"))))
+    for junction in root.findall("junction"):
+        for connection in junction.findall("connection"):
+            incoming = connection.get("incomingRoad")
+            connecting = connection.get("connectingRoad")
+            if incoming not in roads or connecting not in roads:
+                continue
+            for role, own_end in (("predecessor", 0), ("successor", 1)):
+                link = roads[incoming].find(f"link/{role}")
+                if link is not None and link.get("elementType") == "junction" and link.get("elementId") == junction.get("id"):
+                    pairs.add(((incoming, own_end), (connecting, int(connection.get("contactPoint") == "end"))))
+    result = dict(constraints)
+    while True:
+        rejected = set()
+        for first, second in pairs:
+            if first not in result or second not in result:
+                rejected.update(key for key in (first, second) if key in result)
+            else:
+                sign = 1 if first[1] != second[1] else -1
+                if sign * np.dot(result[first], result[second]) < math.cos(math.radians(1)):
+                    rejected.update((first, second))
+        if not rejected:
+            return result
+        for key in rejected:
+            result.pop(key, None)
+
+
 def smooth_generated_roads(root, groups, boundaries, max_error=0.05):
     """Refit generated polylines, then rebuild profiles and native s/t anchors."""
     roads, vertices = {}, {}
@@ -523,6 +710,9 @@ def smooth_generated_roads(root, groups, boundaries, max_error=0.05):
         roads[road.get("id")] = road
         vertices[road.get("id")] = np.asarray(points)
     constraints = _endpoint_constraints(roads, vertices)
+    cap_constraints = _compatible_cap_constraints(
+        root, roads, _boundary_endpoint_constraints(vertices, groups, boundaries)
+    )
     report = {
         "base_reference_deviation_m": max_error,
         "max_reference_deviation_m": 4 * max_error,
@@ -531,6 +721,10 @@ def smooth_generated_roads(root, groups, boundaries, max_error=0.05):
         "roads_smoothed": 0,
         "boundary_fallback_samples": 0,
         "endpoint_constraints": len(constraints),
+        "source_cap_candidates": len(cap_constraints),
+        "source_cap_constraints": 0,
+        "folding_roads_remaining": [],
+        "cell_guard_improvements": 0,
     }
     for key, road in roads.items():
         points = vertices[key]
@@ -540,7 +734,11 @@ def smooth_generated_roads(root, groups, boundaries, max_error=0.05):
         end = constraints.get((key, 1), directions[-1])
         changes = [np.linalg.norm(start - directions[0]), np.linalg.norm(end - directions[-1])]
         changes.extend(np.linalg.norm(np.diff(directions, axis=0), axis=1))
-        if max(changes) < 1e-7:
+        baseline_unchanged = max(changes) < 1e-7
+        cap_start = cap_constraints.get((key, 0), start)
+        cap_end = cap_constraints.get((key, 1), end)
+        cap_change = max(np.linalg.norm(cap_start - start), np.linalg.norm(cap_end - end))
+        if baseline_unchanged and cap_change < 1e-7:
             continue
         curve = SmoothReference(points, max_error, start, end)
         group = groups.get(int(key))
@@ -560,18 +758,19 @@ def smooth_generated_roads(root, groups, boundaries, max_error=0.05):
                             BoundaryPart(first, last, LineString(left), LineString(right))
                         )
         candidate = copy.deepcopy(road)
-        fallback, folding = _rebuild_lanes(candidate, curve, parts)
+        fallback, folding, bad_cells = _rebuild_lanes(candidate, curve, parts)
         if folding > 0.01:
             wider_curve = SmoothReference(points, 4 * max_error, start, end)
             wider_candidate = copy.deepcopy(road)
-            wider_fallback, wider_folding = _rebuild_lanes(wider_candidate, wider_curve, parts)
+            wider_fallback, wider_folding, wider_cells = _rebuild_lanes(wider_candidate, wider_curve, parts)
             if wider_folding + 0.001 < folding:
                 curve, candidate, fallback = wider_curve, wider_candidate, wider_fallback
                 report["adaptive_roads"] += 1
                 folding = wider_folding
+                bad_cells = wider_cells
             rounded_curve = SmoothReference(points, 4 * max_error, start, end, round_corners=True)
             rounded_candidate = copy.deepcopy(road)
-            rounded_fallback, rounded_folding = _rebuild_lanes(
+            rounded_fallback, rounded_folding, rounded_cells = _rebuild_lanes(
                 rounded_candidate, rounded_curve, parts
             )
             if rounded_folding + 0.001 < folding:
@@ -579,6 +778,46 @@ def smooth_generated_roads(root, groups, boundaries, max_error=0.05):
                     report["adaptive_roads"] += 1
                 curve, candidate, fallback = rounded_curve, rounded_candidate, rounded_fallback
                 report["rounded_roads"] += 1
+                folding, bad_cells = rounded_folding, rounded_cells
+        # Broader bounded rounding is attempted only for a diagnosed invalid
+        # strip. Never discard boundary vertices or clamp the actual lane width.
+        if folding > 0.01 or bad_cells:
+            for error in (8 * max_error, 16 * max_error):
+                try:
+                    trial_curve = SmoothReference(points, error, start, end, round_corners=True)
+                except ValueError:
+                    continue
+                trial = copy.deepcopy(road)
+                trial_fallback, trial_folding, trial_cells = _rebuild_lanes(trial, trial_curve, parts)
+                if (trial_folding, trial_cells) < (folding - 0.001, bad_cells):
+                    curve, candidate, fallback = trial_curve, trial, trial_fallback
+                    folding, bad_cells = trial_folding, trial_cells
+                    report["cell_guard_improvements"] += 1
+                    report["max_reference_deviation_m"] = max(report["max_reference_deviation_m"], error)
+        if cap_change > 1e-7:
+            cap_fit = None
+            for error, rounded in ((max_error, False), (4 * max_error, True), (8 * max_error, True), (16 * max_error, True)):
+                try:
+                    trial_curve = SmoothReference(points, error, cap_start, cap_end, round_corners=rounded)
+                except ValueError:
+                    continue
+                trial = copy.deepcopy(road)
+                trial_fallback, trial_folding, trial_cells = _rebuild_lanes(trial, trial_curve, parts)
+                if trial_cells <= max(bad_cells, 1) and trial_folding <= max(folding + .001, 0.20):
+                    if cap_fit is None or (trial_folding, trial_cells) < cap_fit[0]:
+                        cap_fit = ((trial_folding, trial_cells), trial_curve, trial, trial_fallback, error)
+                if cap_fit is not None and trial_folding < 1e-8 and trial_cells == 0:
+                    break
+            if cap_fit is not None:
+                (folding, bad_cells), curve, candidate, fallback, error = cap_fit
+                report["source_cap_constraints"] += int((key, 0) in cap_constraints) + int((key, 1) in cap_constraints)
+                report["max_reference_deviation_m"] = max(report["max_reference_deviation_m"], error)
+            elif baseline_unchanged:
+                continue
+        if folding > 0.01 or bad_cells:
+            report["folding_roads_remaining"].append(
+                {"road": key, "negative_strip_area_m2": folding, "invalid_cells": bad_cells}
+            )
         road.replace(road.find("lanes"), candidate.find("lanes"))
         _remap_anchors(road, curve, points)
         curve.write(road.find("planView"))

@@ -41,6 +41,7 @@ def get_crosswalks(
         obj
         for obj in road.objects
         if _is_crosswalk_object_type(obj.type, config)
+        and not getattr(obj, "represented_lane_surface", False)
     ]:
         pos, tan, _, _ = road.plan_view.calc(crosswalk.s, compute_curvature=False)
         position = np.array(
@@ -53,7 +54,7 @@ def get_crosswalks(
         # origin of local u/v coordinate system that hdg rotates about
         o = np.atleast_2d(position)
         # rotation matrix
-        rotation_angle = tan + crosswalk.hdg
+        rotation_angle = tan + float(crosswalk.hdg or 0.0)
         rotation_matrix = np.array(
             [
                 [np.cos(rotation_angle), -np.sin(rotation_angle)],
@@ -74,6 +75,27 @@ def get_crosswalks(
                 rot_p = np.squeeze((rotation_matrix @ (p.T - o.T) + o.T).T)
             corners = np.vstack((corners, rot_p))
 
+        if len(corners) == 2:
+            # Some OpenDRIVE maps encode a zebra crossing via a 2-point centerline
+            # outline plus object width/length. Reconstruct the 4-corner rectangle.
+            seg = corners[1] - corners[0]
+            seg_len = float(np.linalg.norm(seg))
+            if seg_len > 1e-6:
+                normal = np.array([-seg[1], seg[0]]) / seg_len
+                raw_w = getattr(crosswalk, "width", None)
+                raw_l = getattr(crosswalk, "length", None)
+                dims = [float(d) for d in (raw_w, raw_l) if d is not None and float(d) > 0.1]
+                strip_w = min(dims) if dims else 2.5
+                half_w = min(max(strip_w * 0.5, 0.5), 4.0)
+                corners = np.array(
+                    [
+                        corners[0] - half_w * normal,
+                        corners[1] - half_w * normal,
+                        corners[1] + half_w * normal,
+                        corners[0] + half_w * normal,
+                    ]
+                )
+
         if len(corners) < 4:
             logging.warning(
                 "Skipping crosswalk object %s: fewer than four outline corners", crosswalk.id
@@ -93,14 +115,22 @@ def get_crosswalks(
         # object has more than four elements -> fit rectangle over polygon and select closest vertices as corners
         else:
             rect = MultiPoint(corners).minimum_rotated_rectangle
+            if rect.geom_type != "Polygon" or len(rect.exterior.coords) < 4:
+                logging.warning(
+                    "Skipping degenerate crosswalk object %s: minimum_rotated_rectangle is %s",
+                    crosswalk.id,
+                    rect.geom_type,
+                )
+                continue
+            rect_coords = list(rect.exterior.coords)
             lower_left = np.argmin(
-                np.linalg.norm(np.array(rect.boundary.coords[1]) - corners, axis=1)
+                np.linalg.norm(np.array(rect_coords[1]) - corners, axis=1)
             )
             lower_right = np.argmin(
-                np.linalg.norm(np.array(rect.boundary.coords[2]) - corners, axis=1)
+                np.linalg.norm(np.array(rect_coords[2]) - corners, axis=1)
             )
             upper_left = np.argmin(
-                np.linalg.norm(np.array(rect.boundary.coords[0]) - corners, axis=1)
+                np.linalg.norm(np.array(rect_coords[0]) - corners, axis=1)
             )
 
             # select long side as lanelet boundaries assuming index 0 corresponds to lower left corner
@@ -126,6 +156,18 @@ def get_crosswalks(
                 else:
                     logging.warning("odr2cr crossing computation: case not supported yet.")
                     continue
+            if (
+                len(left_vertices) < 2
+                or len(right_vertices) < 2
+                or left_vertices.shape != right_vertices.shape
+            ):
+                logging.warning(
+                    "Skipping degenerate crosswalk object %s: mismatched boundary shapes %s vs %s",
+                    crosswalk.id,
+                    left_vertices.shape,
+                    right_vertices.shape,
+                )
+                continue
         center_vertices = (left_vertices + right_vertices) / 2
         # create ConversionLanelet
         lanelet = ConversionLanelet(

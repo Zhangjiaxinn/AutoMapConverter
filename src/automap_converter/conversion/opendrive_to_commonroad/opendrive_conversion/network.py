@@ -1,4 +1,5 @@
 import copy
+import math
 from collections import deque
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -27,9 +28,10 @@ from commonroad.scenario.traffic_sign import (
     TrafficSignIDUsa,
     TrafficSignIDZamunda,
 )
-from pyproj import CRS, Transformer
+from pyproj import Transformer
 
 from automap_converter.core.common_file_reader_writer import project_lanelet
+from automap_converter.core.traceability import horizontal_crs
 from automap_converter.core.config.general_config import GeneralConfig, general_config
 from automap_converter.core.config.opendrive_config import OpenDriveConfig, open_drive_config
 from automap_converter.conversion.opendrive_to_commonroad.support.conversion_lanelet import ConversionLanelet
@@ -214,6 +216,37 @@ class Network:
         self._crosswalks = []
         self._country_ID = None
 
+    @staticmethod
+    def _lanelet_polygon(lanelet):
+        from shapely.geometry import Polygon
+
+        left = getattr(lanelet, "left_vertices", None)
+        right = getattr(lanelet, "right_vertices", None)
+        if left is None or right is None or len(left) < 2 or len(right) < 2:
+            return None
+        coords = [(float(p[0]), float(p[1])) for p in left] + [
+            (float(p[0]), float(p[1])) for p in reversed(right)
+        ]
+        poly = Polygon(coords)
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        if poly.is_empty or poly.area <= 1e-4:
+            return None
+        return poly
+
+    def _is_duplicate_crosswalk(self, candidate) -> bool:
+        cand_poly = self._lanelet_polygon(candidate)
+        if cand_poly is None:
+            return False
+        for existing in self._crosswalks:
+            ex_poly = self._lanelet_polygon(existing)
+            if ex_poly is None or not cand_poly.intersects(ex_poly):
+                continue
+            inter_area = cand_poly.intersection(ex_poly).area
+            if inter_area >= 0.5 * min(cand_poly.area, ex_poly.area):
+                return True
+        return False
+
     def assign_country_id(self, value: str):
         """Assign country ID according to the ISO 3166-1 3 letter standard
 
@@ -270,8 +303,12 @@ class Network:
             self._traffic_signs.extend(traffic_signs)
             self._stop_lines.extend(stop_lines)
 
-            # Get crosswalks
-            self._crosswalks.extend(get_crosswalks(road, self._config))
+            # Get crosswalks (deduplicating identical physical crosswalk polygons
+            # that are represented on both a dedicated sidewalk road and a crossed
+            # driving road).
+            for cw in get_crosswalks(road, self._config):
+                if not self._is_duplicate_crosswalk(cw):
+                    self._crosswalks.append(cw)
 
             # stop lines from road objects
             self._stop_lines_from_road(road)
@@ -321,7 +358,7 @@ class Network:
 
                         # convert km/h or mph to m/s
                         if unit_speed == "km/h":
-                            max_speed = max_speed * 0.277
+                            max_speed = max_speed / 3.6
                         elif unit_speed == "mph":
                             max_speed = max_speed * 0.44704
 
@@ -451,10 +488,29 @@ class Network:
         self._link_index.update_intersection_lane_id(lanelet_network.old_lanelet_ids())
         # self.traffic_signal_elements.update_traffic_signs_map_lane_id(lanelet_network.old_lanelet_ids())
 
+        existing_cw_polys = []
+        for ll in lanelet_network.lanelets:
+            if LaneletType.CROSSWALK in (ll.lanelet_type or set()):
+                p = self._lanelet_polygon(ll)
+                if p is not None:
+                    existing_cw_polys.append(p)
+
+        added_crosswalks = []
         for crosswalk in self._crosswalks:
             if transformer is not None:
                 project_lanelet(crosswalk, transformer)
+            cw_poly = self._lanelet_polygon(crosswalk)
+            if cw_poly is not None and any(
+                cw_poly.intersects(ep)
+                and cw_poly.intersection(ep).area >= 0.5 * min(cw_poly.area, ep.area)
+                for ep in existing_cw_polys
+            ):
+                continue
+            if cw_poly is not None:
+                existing_cw_polys.append(cw_poly)
             lanelet_network.add_lanelet(crosswalk)
+            added_crosswalks.append(crosswalk)
+        self._crosswalks = added_crosswalks
 
         # generating intersections
         incoming_lanelet_ids = set().union(
@@ -490,11 +546,16 @@ class Network:
         lanelet_network.add_stop_lines_to_network(self._stop_lines)
 
         # create virtual traffic signs for individual lane speed limits
+        # Include any lanelet that explicitly declares an OpenDRIVE lane speed
+        # (including shoulder/sidewalk/bicycle lanes with explicit <speed> tags).
         drivable_lanelets = [
             lanelet.lanelet_id
             for lanelet in lanelet_network.lanelets
-            if lanelet.lanelet_type
-            not in [{LaneletType.BICYCLE_LANE}, {LaneletType.SIDEWALK}, {LaneletType.BORDER}]
+            if (
+                lanelet.lanelet_type
+                not in [{LaneletType.BICYCLE_LANE}, {LaneletType.SIDEWALK}, {LaneletType.BORDER}]
+                or lanelet.speed is not None
+            )
         ]
 
         # for all lanelets with no predecessor and no traffic sign, add a virtual sign to the lanelet
@@ -525,6 +586,25 @@ class Network:
 
         self.find_lane_speed_changes(drivable_lanelets, lanelet_network)
         self.reference_traffic_signs_with_equal_speed(drivable_lanelets, lanelet_network)
+        # Ensure any remaining lanelet with an explicit OpenDRIVE speed (e.g. in a
+        # cycle or disconnected non-driving component) still receives a virtual sign.
+        added_extra_speed_sign = False
+        for lanelet_id in drivable_lanelets:
+            lane_obj = lanelet_network.find_lanelet_by_id(lanelet_id)
+            if lane_obj is None or lane_obj.speed is None:
+                continue
+            has_max_speed = any(
+                elem.traffic_sign_element_id.name == "MAX_SPEED"
+                for sign_id in lane_obj.traffic_signs
+                for sign in [lanelet_network.find_traffic_sign_by_id(sign_id)]
+                if sign is not None
+                for elem in sign.traffic_sign_elements
+            )
+            if not has_max_speed:
+                self.add_virtual_traffic_sign(lane_obj, lanelet_network)
+                added_extra_speed_sign = True
+        if added_extra_speed_sign:
+            self.reference_traffic_signs_with_equal_speed(drivable_lanelets, lanelet_network)
         lanelet_network = update_line_markings(lanelet_network)
         return convert_to_base_lanelet_network(lanelet_network)
 
@@ -560,65 +640,68 @@ class Network:
     def reference_traffic_signs_with_equal_speed(
         self, lanelets: List[int], lanelet_network: ConversionLaneletNetwork
     ):
-        """If there are multiple lanelets that all have an equal lane speed, finds the first traffic sign of any
-        predecessor with the same speed and references it for all lanelets.
+        """Propagate equal-speed MAX_SPEED traffic signs across connected drivable lanelets.
+
+        Handles multi-hop downstream chains, speed changes, and cyclic networks without
+        mutating the input list during iteration.
 
         :param lanelets: The lanelets to be considered.
         :param lanelet_network: The lanelet network that the lanelets belong to.
         """
-        visited = []
-        for lane in lanelets:
-            visited.append(lane)
-            lane = lanelet_network.find_lanelet_by_id(lane)
-            speeds = [
-                lanelet_network.find_lanelet_by_id(pred).speed
-                for pred in lane.predecessor
-                if lane.speed is not None
-            ]
-            if not speeds == [] and speeds.count(speeds[0]) == len(speeds):
-                # lane speeds are all the same, find first sign with equal speed
-                predecessors = deque(lane.predecessor)
-                # if we find a sign, update all the visited lanes with a reference to it
-                update_with_reference = []
-                traffic_sign_found = False
-                while not traffic_sign_found:
-                    while predecessors:
-                        pred = predecessors.popleft()
-                        visited.append(pred)
-                        update_with_reference.append(pred)
-                        # if we visited a predecessor, we can remove it from the lanelets, so we don't visit it twice
-                        if pred in lanelets:
-                            lanelets.remove(pred)
-                        # If we haven't already visited the predecessor, then extend the list of predecessors but only
-                        # by new unique predecessors.
-                        if pred not in visited:
-                            predecessors.extend(
-                                [
-                                    p
-                                    for p in lanelet_network.find_lanelet_by_id(pred).predecessor
-                                    if p not in predecessors
-                                ]
-                            )
+        drivable = set(lanelets)
 
-                        # check if the predecessor has a traffic sign with equal speed as the lane
-                        sign = self.get_traffic_sign_with_equal_speed(
-                            lanelet_network.find_lanelet_by_id(pred), lanelet_network, speeds[0]
-                        )
-                        if sign is not None:
-                            traffic_sign_found = True
-                            # update all traversed predecessors with a reference to this signal, do not add reference
-                            # if lane already has a sign
-                            for update_lane_id in update_with_reference:
-                                update_lane = lanelet_network.find_lanelet_by_id(update_lane_id)
-                                if (
-                                    sign.traffic_sign_id not in update_lane.traffic_signs
-                                    and self.get_traffic_sign_with_equal_speed(
-                                        update_lane, lanelet_network, speeds[0]
-                                    ) is None
-                                ):
-                                    update_lane.add_traffic_sign_to_lanelet(sign.traffic_sign_id)
-                            break
-                    break
+        def has_any_speed_sign(lane_obj: ConversionLanelet) -> bool:
+            for sid in lane_obj.traffic_signs:
+                sign_obj = lanelet_network.find_traffic_sign_by_id(sid)
+                if sign_obj is None:
+                    continue
+                for elem in sign_obj.traffic_sign_elements:
+                    if elem.traffic_sign_element_id.name == "MAX_SPEED":
+                        return True
+            return False
+
+        def propagate_from(start_lane: ConversionLanelet, sign: TrafficSign, speed: float):
+            queue = deque([start_lane])
+            visited = {start_lane.lanelet_id}
+            while queue:
+                current = queue.popleft()
+                for succ_id in current.successor:
+                    if succ_id in visited or succ_id not in drivable:
+                        continue
+                    visited.add(succ_id)
+                    succ = lanelet_network.find_lanelet_by_id(succ_id)
+                    if succ is None or succ.speed is None:
+                        continue
+                    if not math.isclose(float(succ.speed), speed, rel_tol=1e-6, abs_tol=1e-6):
+                        continue
+                    if self.get_traffic_sign_with_equal_speed(succ, lanelet_network, speed) is not None:
+                        continue
+                    if has_any_speed_sign(succ):
+                        continue
+                    succ.add_traffic_sign_to_lanelet(sign.traffic_sign_id)
+                    queue.append(succ)
+
+        for lane_id in list(lanelets):
+            lane = lanelet_network.find_lanelet_by_id(lane_id)
+            if lane is None or lane.speed is None:
+                continue
+            sign = self.get_traffic_sign_with_equal_speed(
+                lane, lanelet_network, float(lane.speed)
+            )
+            if sign is not None:
+                propagate_from(lane, sign, float(lane.speed))
+
+        for lane_id in list(lanelets):
+            lane = lanelet_network.find_lanelet_by_id(lane_id)
+            if lane is None or lane.speed is None:
+                continue
+            if not has_any_speed_sign(lane):
+                self.add_virtual_traffic_sign(lane, lanelet_network)
+                sign = self.get_traffic_sign_with_equal_speed(
+                    lane, lanelet_network, float(lane.speed)
+                )
+                if sign is not None:
+                    propagate_from(lane, sign, float(lane.speed))
 
     def find_lane_speed_changes(
         self, lanelets: List[int], lanelet_network: ConversionLaneletNetwork
@@ -629,25 +712,23 @@ class Network:
         :param lanelets: The list of lanelets that is checked for changes in lane speeds.
         :param lanelet_network: The lanelet network that the lanelets belong to.
         """
-        visited = []
-        for lane in lanelets:
-            lane = lanelet_network.find_lanelet_by_id(lane)
-            visited.append(lane.lanelet_id)
-            if lane.speed is None:
+        for lane_id in list(lanelets):
+            lane = lanelet_network.find_lanelet_by_id(lane_id)
+            if lane is None or lane.speed is None:
                 continue
-            for pred in lane.predecessor:
-                if lanelet_network.find_lanelet_by_id(pred).speed != lane.speed:
+            if self.get_traffic_sign_with_equal_speed(
+                lane, lanelet_network, float(lane.speed)
+            ) is not None:
+                continue
+            for pred_id in lane.predecessor:
+                pred = lanelet_network.find_lanelet_by_id(pred_id)
+                if pred is None:
+                    continue
+                if pred.speed is None or not math.isclose(
+                    float(pred.speed), float(lane.speed), rel_tol=1e-6, abs_tol=1e-6
+                ):
                     self.add_virtual_traffic_sign(lane, lanelet_network)
                     break
-                # Only extend lanelets by unique predecessors, if we have not already visisted them
-                if pred not in visited:
-                    lanelets.extend(
-                        [
-                            p
-                            for p in lanelet_network.find_lanelet_by_id(pred).predecessor
-                            if p not in lanelets
-                        ]
-                    )
 
     def get_traffic_sign_with_equal_speed(
         self, lanelet: ConversionLanelet, lanelet_network: ConversionLaneletNetwork, speed: float
@@ -662,6 +743,8 @@ class Network:
         """
         for id in lanelet.traffic_signs:
             sign = lanelet_network.find_traffic_sign_by_id(id)
+            if sign is None:
+                continue
             for elem in sign.traffic_sign_elements:
                 if (
                     elem.traffic_sign_element_id
@@ -673,7 +756,10 @@ class Network:
                         TrafficSignIDSpain.MAX_SPEED,
                         TrafficSignIDRussia.MAX_SPEED,
                     ]
-                    and float(elem.additional_values[0]) == speed
+                    and elem.additional_values
+                    and math.isclose(
+                        float(elem.additional_values[0]), float(speed), rel_tol=1e-6, abs_tol=1e-6
+                    )
                 ):
                     return sign
         return None
@@ -725,9 +811,11 @@ class Network:
             if longitude is not None and latitude is not None:
                 location_kwargs = dict(gps_latitude=latitude, gps_longitude=longitude)
 
-            crs_from = CRS(self._geo_ref)
-            crs_to = CRS(self._config.proj_string_odr)
-            transformer = Transformer.from_proj(crs_from, crs_to)
+            crs_from = horizontal_crs(self._geo_ref)
+            crs_to = horizontal_crs(self._config.proj_string_odr)
+            transformer = Transformer.from_crs(
+                crs_from, crs_to, always_xy=True, allow_ballpark=False
+            )
 
         location = Location(
             geo_transformation=(

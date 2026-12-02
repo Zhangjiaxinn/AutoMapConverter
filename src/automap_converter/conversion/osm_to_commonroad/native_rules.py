@@ -1,6 +1,9 @@
 """Apply public OSM per-lane rules using this leg's explicit creation events."""
 
+import json
+
 from lxml import etree
+from pyproj import Transformer
 
 from automap_converter.core.traceability import tags
 from automap_converter.formats.lanelet2.shared_geometry import sort_native_objects
@@ -22,9 +25,27 @@ def apply_lane_rules(source, target):
         else:
             tag.set("v", str(value))
 
+    # Current corridor membership is generated for this output, not an
+    # ancestral road-ID or cached shape to be restored by the next converter.
+    groups = {key: str(i) for i, key in enumerate(roads)}
     for lane in root.findall("relation"):
         data = tags(lane)
         source_ids = data.get("source:osm:ways", "").split(",")
+        model = json.loads(data.get("automap:osm_road_model", "{}"))
+        connector = data.get("source:osm:generated_connector") == "yes" or model.get("connector")
+        if data.get("type") == "lanelet":
+            set_tag(lane, "road:role", "connector" if connector else "body")
+            if len(source_ids) == 1 and source_ids[0] in roads:
+                road = roads[source_ids[0]]
+                set_tag(lane, "road:group", groups[source_ids[0]])
+                set_tag(lane, "road:class", road.get("highway", "unclassified"))
+                set_tag(lane, "road:oneway", model.get("oneway", road.get("oneway", "no")))
+                set_tag(lane, "road:forward", data.get("source:osm:forward", "yes"))
+                for key in ("name", "ref", "layer", "bridge", "tunnel"):
+                    if key in road:
+                        set_tag(lane, "road:" + key, road[key])
+                if "turn:lanes" in road:
+                    set_tag(lane, "road:turn_lanes", road["turn:lanes"])
         if data.get("type") != "lanelet" or len(source_ids) != 1 or source_ids[0] not in roads:
             continue
         road = roads[source_ids[0]]
@@ -64,6 +85,85 @@ def apply_lane_rules(source, target):
         ):
             set_tag(rule, key, val)
         etree.SubElement(lane, "member", type="relation", ref=rule_id, role="regulatory_element")
+    from automap_converter.core.config.general_config import general_config
+
+    forward = Transformer.from_crs(4326, general_config.proj_string_cr, always_xy=True)
+    used_controls = {n.get("ref") for w in src.findall("way") if tags(w).get("highway") for n in w.findall("nd")}
+    src_nodes_by_id = {n.get("id"): n for n in src.findall("node")}
+    control_kinds = {"crossing", "traffic_signals", "stop", "give_way"}
+    control_keys = {
+        "highway",
+        "crossing",
+        "crossing:signals",
+        "crossing:markings",
+        "traffic_signals",
+        "direction",
+    }
+    for node in src.findall("node"):
+        values = tags(node)
+        if node.get("id") not in used_controls or values.get("highway") not in control_kinds:
+            continue
+        next_id -= 1
+        physical = etree.SubElement(root, "node", id=str(next_id), version="1", lat=node.get("lat"), lon=node.get("lon"))
+        x, y = forward.transform(float(node.get("lon")), float(node.get("lat")))
+        for key, value in {
+            "local_x": x,
+            "local_y": y,
+            **{k: v for k, v in values.items() if k in control_keys},
+        }.items():
+            set_tag(physical, key, value)
+    # Emit OSM turn restrictions as current-group physical via nodes so they
+    # survive L2 <-> OD <-> OSM without storing ancestral OSM way IDs.
+    src_ways_by_id = {w.get("id"): w for w in src.findall("way")}
+    for relation in src.findall("relation"):
+        rtags = tags(relation)
+        if rtags.get("type") != "restriction" or not rtags.get("restriction"):
+            continue
+        from_ref = next(
+            (m.get("ref") for m in relation.findall("member") if m.get("type") == "way" and m.get("role") == "from"),
+            None,
+        )
+        to_ref = next(
+            (m.get("ref") for m in relation.findall("member") if m.get("type") == "way" and m.get("role") == "to"),
+            None,
+        )
+        if from_ref not in groups and to_ref not in groups:
+            continue
+        from_group = groups.get(from_ref, "")
+        to_group = groups.get(to_ref, "")
+        via_node = None
+        for member in relation.findall("member"):
+            if member.get("role") != "via":
+                continue
+            if member.get("type") == "node" and member.get("ref") in src_nodes_by_id:
+                via_node = src_nodes_by_id[member.get("ref")]
+                break
+            if member.get("type") == "way" and member.get("ref") in src_ways_by_id:
+                nds = [nd.get("ref") for nd in src_ways_by_id[member.get("ref")].findall("nd")]
+                if nds and nds[0] in src_nodes_by_id:
+                    via_node = src_nodes_by_id[nds[0]]
+                    break
+        if via_node is None:
+            from_nds = {nd.get("ref") for nd in src_ways_by_id.get(from_ref, etree.Element("w")).findall("nd")}
+            to_nds = {nd.get("ref") for nd in src_ways_by_id.get(to_ref, etree.Element("w")).findall("nd")}
+            shared = sorted(from_nds & to_nds)
+            if shared and shared[0] in src_nodes_by_id:
+                via_node = src_nodes_by_id[shared[0]]
+        if via_node is None:
+            continue
+        next_id -= 1
+        physical = etree.SubElement(
+            root, "node", id=str(next_id), version="1", lat=via_node.get("lat"), lon=via_node.get("lon")
+        )
+        x, y = forward.transform(float(via_node.get("lon")), float(via_node.get("lat")))
+        for key, value in (
+            ("local_x", x),
+            ("local_y", y),
+            ("road:restriction", rtags["restriction"]),
+            ("road:from_group", from_group),
+            ("road:to_group", to_group),
+        ):
+            set_tag(physical, key, value)
     # The legacy generator's transient current-road model is not serialized as
     # a reconstruction aid for the next conversion.
     for tag in list(root.xpath(".//tag[starts-with(@k,'automap:osm_road_model')]")):

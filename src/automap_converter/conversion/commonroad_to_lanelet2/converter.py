@@ -16,6 +16,7 @@ from lxml import etree
 from automap_converter.core.config.general_config import GeneralConfig, general_config
 from automap_converter.core.config.coordinate_defaults import LANELET2_DEFAULT_CRS
 from automap_converter.core.config.lanelet2_config import Lanelet2Config, lanelet2_config
+from automap_converter.core.traceability import horizontal_crs
 from automap_converter.conversion.commonroad_to_lanelet2.utils import generate_unique_id
 from automap_converter.formats.lanelet2.map import (
     Multipolygon,
@@ -127,6 +128,8 @@ def _extract_and_convert_subtype_name(
         return "bicycle_lane", True
     if "exitRamp" in common_subtypes:
         return "exit", True
+    if "accessRamp" in common_subtypes:
+        return "entry", True
     if "busLane" in common_subtypes:
         return "bus_lane", True
     if "highway" in common_subtypes or "interstate" in common_subtypes:
@@ -151,7 +154,7 @@ def _vertices_are_equal(
     if len(vertices1) != len(vertices2):
         return False
     diff = np.array(vertices1) - np.array(vertices2)
-    if np.abs(np.max(diff)) < ways_are_equal_tolerance:
+    if np.max(np.abs(diff)) < ways_are_equal_tolerance:
         return True
     return False
 
@@ -187,7 +190,7 @@ class CR2LaneletConverter:
         Creates a Transformer object for conversion from CR o Lanelet2.
         The input projection is determined from the geo transformation of the CR scenario if provided, otherwise the
         projection string from self._config is used,
-        The output projection is set to "ETRF89".
+        The output geographic coordinates are WGS84, as stored in OSM nodes.
         Additionally, the x and y translation from the scenario object are considered (if provided).
         """
         loc: Location = scenario.location
@@ -205,9 +208,10 @@ class CR2LaneletConverter:
                 )
         if proj_string_from is None:
             proj_string_from = self._cr_config.proj_string_cr
-        crs_from = CRS(proj_string_from)
+        crs_from = horizontal_crs(proj_string_from)
         crs_to = CRS(LANELET2_DEFAULT_CRS)
-        self.transformer = Transformer.from_proj(crs_from, crs_to)
+        # Existing callers consume latitude, longitude in the CRS axis order.
+        self.transformer = Transformer.from_crs(crs_from, crs_to, allow_ballpark=False)
 
     @property
     def id_count(self) -> int:
@@ -236,6 +240,7 @@ class CR2LaneletConverter:
         self.right_ways = {}
         self._odr_lane_to_osm_relation = {}
         self._odr_lane_to_cr_lanelet = {}
+        self._cr_lanelet_to_osm_relation = {}
         self._traffic_sign_to_osm_way = {}
         self._pending_speed_sign_relations = []
         self._speed_sign_to_regulatory_element = {}
@@ -316,7 +321,7 @@ class CR2LaneletConverter:
                 x, y = self._get_shared_last_nodes_from_other_lanelets(ll)
                 if x is None or y is None:
                     x, y = self.last_nodes.get(ll.lanelet_id, (None, None))
-                way_tl = Way(self.id_count, [x, y])
+                way_tl = Way(self.id_count, [x, y], tag_dict={"type": "virtual", "virtual": "yes"})
                 self.osm.add_way(way_tl)
                 way_list = [way_tl.id_]
                 regulatory_element_id = self.id_count
@@ -328,8 +333,12 @@ class CR2LaneletConverter:
                         tag_dict={"subtype": "traffic_light", "type": "regulatory_element"},
                     )
                 )
-                get_way_relation_key = list(self.osm.way_relations.keys())[idx]
+                get_way_relation_key = self._cr_lanelet_to_osm_relation.get(ll.lanelet_id)
+                if get_way_relation_key is None:
+                    continue
                 way_rel = self.osm.find_way_rel_by_id(get_way_relation_key)
+                if way_rel is None:
+                    continue
                 reg_elements_arr = way_rel.regulatory_elements
                 if regulatory_element_id not in reg_elements_arr:
                     reg_elements_arr.append(regulatory_element_id)
@@ -423,6 +432,10 @@ class CR2LaneletConverter:
         traffic_light_subtype = traffic_light_subtype[:-1]
         signal_tags = ({"source:opendrive:signal": light.opendrive_signal_key}
                        if getattr(light, "opendrive_signal_key", None) else {})
+        if getattr(light, "opendrive_signal_type", None):
+            signal_tags["signal_type"] = str(light.opendrive_signal_type)
+            if getattr(light, "opendrive_signal_subtype", None) is not None:
+                signal_tags["signal_subtype"] = str(light.opendrive_signal_subtype)
         # traffic_light_subtype = light.traffic_light_cycle.cycle_elements[0].state.value
         # Autoware supports that traffic lights only consist of 2 nodes instead of 3
         if autoware:
@@ -796,6 +809,7 @@ class CR2LaneletConverter:
 
         # add the way relation to the osm
         self.osm.add_way_relation(way_rel)
+        self._cr_lanelet_to_osm_relation[lanelet.lanelet_id] = str(way_rel.id_)
         locations = set(getattr(lanelet, "opendrive_lane_locations", set()))
         road_id = getattr(lanelet, "opendrive_road_id", None)
         lane_id = getattr(lanelet, "opendrive_lane_id", None)
@@ -1187,15 +1201,18 @@ class CR2LaneletConverter:
                 traffic_sign_way_id = self._traffic_sign_to_osm_way.get(traffic_sign_id)
                 if traffic_sign_way_id is not None:
                     refers.append(traffic_sign_way_id)
+                reg_tags = {
+                    "sign_type": f"{max_speed} m/s" if max_speed else "",
+                    "subtype": "speed_limit",
+                    "type": "regulatory_element",
+                }
+                if bool(getattr(sign, "virtual", False)):
+                    reg_tags["virtual"] = "yes"
                 self.osm.add_regulatory_element(
                     RegulatoryElement(
                         speed_sign_id,
                         refers=refers,
-                        tag_dict={
-                            "sign_type": f"{max_speed} m/s" if max_speed else "",
-                            "subtype": "speed_limit",
-                            "type": "regulatory_element",
-                        },
+                        tag_dict=reg_tags,
                     )
                 )
                 self._speed_sign_to_regulatory_element[traffic_sign_id] = speed_sign_id

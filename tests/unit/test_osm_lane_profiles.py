@@ -44,9 +44,13 @@ def make_two_lanes(path: Path):
 
 
 def test_default_condensation_uses_public_roads_not_reconstruction_profiles(tmp_path):
+    from dataclasses import replace
+    from automap_converter.api.settings import current_runtime_settings, use_runtime_settings
+
     a, b, c = [tmp_path / name for name in ("source.osm", "roads.osm", "lanes.osm")]
     make_two_lanes(a)
-    convert_lanelet2_to_osm(a, b, tmp_path / "first")
+    with use_runtime_settings(replace(current_runtime_settings(), osm_profile="public")):
+        convert_lanelet2_to_osm(a, b, tmp_path / "first")
     root = etree.parse(str(b)).getroot()
     roads = [w for w in root.findall("way") if tags(w).get("highway")]
     assert len(roads) == 1
@@ -87,15 +91,19 @@ def test_actual_osm_geometry_mutation_is_not_restored_from_hidden_source_cache(t
 
 
 def test_ancestral_profile_is_not_an_input_to_default_conversion(tmp_path):
+    from dataclasses import replace
+    from automap_converter.api.settings import current_runtime_settings, use_runtime_settings
+
     a, b, c = [tmp_path / name for name in ("source.osm", "roads.osm", "lanes.osm")]
     make_two_lanes(a)
-    convert_lanelet2_to_osm(a, b, tmp_path / "first")
-    tree = etree.parse(str(b))
-    profile = etree.SubElement(tree.getroot(), "relation", id="-99999")
-    etree.SubElement(profile, "tag", k="type", v="automap:lane_profile")
-    etree.SubElement(profile, "tag", k="widths", v="nan," * 8 + "nan")
-    tree.write(str(b))
-    convert_osm_to_lanelet2(b, c, tmp_path / "second")
+    with use_runtime_settings(replace(current_runtime_settings(), osm_profile="public")):
+        convert_lanelet2_to_osm(a, b, tmp_path / "first")
+        tree = etree.parse(str(b))
+        profile = etree.SubElement(tree.getroot(), "relation", id="-99999")
+        etree.SubElement(profile, "tag", k="type", v="automap:lane_profile")
+        etree.SubElement(profile, "tag", k="widths", v="nan," * 8 + "nan")
+        tree.write(str(b))
+        convert_osm_to_lanelet2(b, c, tmp_path / "second")
     assert len(extract_features(c, "lanelet2").features) == 1
 
 

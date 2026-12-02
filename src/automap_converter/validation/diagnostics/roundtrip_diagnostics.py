@@ -208,7 +208,7 @@ DEFAULT_SCENARIOS = {
 def _conversion_contract():
     from automap_converter.api.settings import current_runtime_settings
     if current_runtime_settings().osm_profile == "lanelet2-v1":
-        return "osm-lanelet2-profile/v1; public roads + declared native Lanelet2 detail; provenance identity-only"
+        return "osm-lanelet2-profile/v1; public roads + road-relative custom detail tags (zero extra canvas geometry); provenance identity-only"
     return "native-format-semantics/v1; provenance identity-only; no reconstruction-profile fallback"
 
 
@@ -417,12 +417,15 @@ def _extract_lanelet2(path: Path, prefer_geographic: Optional[bool] = None) -> F
                 key=str(relation.get("id", "")),
                 points=center,
                 width=sum(widths) / len(widths),
-                kind=tags.get("subtype", tags.get("location", "road")),
+                kind={"road_shoulder": "shoulder"}.get(
+                    tags.get("subtype"), tags.get("subtype", tags.get("location", "road"))
+                ),
                 direction=_direction_value(tags.get("one_way:vehicle", tags.get("one_way", tags.get("oneway", "yes")))),
                 left=left,
                 right=right,
                 attributes=_lanelet_attributes(root, relation),
                 rules=_lanelet_rules(root, relation, nodes),
+                measurements={"native_subtype": tags.get("subtype", "")},
             )
         )
     for way in root.findall("way"):
@@ -430,6 +433,7 @@ def _extract_lanelet2(path: Path, prefer_geographic: Optional[bool] = None) -> F
         element_type = tags.get("type", "")
         if element_type in {"stop_line", "traffic_light", "traffic_sign"}:
             semantics[f"primitive:{element_type}"] += 1
+    _attach_standalone_stop_markings(features, root, nodes, ways)
     feature_set = FeatureSet("lanelet2", features, semantics=semantics, geographic=geographic)
     _decorate_features(feature_set, root, path, native_frame)
     feature_set.frame = frame
@@ -507,6 +511,9 @@ def _extract_osm(path: Path, prefer_geographic: Optional[bool] = None) -> Featur
 def _extract_opendrive(path: Path) -> FeatureSet:
     root = parse_xml(path).getroot()
     elements = native_elements(root, "opendrive")
+    from automap_converter.formats.opendrive.parser.parser import textual_road_id_map
+
+    road_id_restore = textual_road_id_map(root)
     opendrive = parse_opendrive(path)
     # Roundtrip geometry is compared in the native OpenDRIVE local frame.
     # geoReference is valid conversion metadata, but applying it here would
@@ -527,11 +534,15 @@ def _extract_opendrive(path: Path) -> FeatureSet:
         widths = [_distance(a, b) for a, b in zip(_resample(left, 20), _resample(right, 20))]
         lanelet_type = getattr(lanelet, "lanelet_type", set()) or set()
         kind = ",".join(sorted(str(item).split(".")[-1].lower() for item in lanelet_type)) or "driving"
-        native_keys = ["|".join(map(str, item)) for item in
-                       getattr(lanelet, "opendrive_lane_locations_detailed", set())]
+        native_keys = [
+            f"{road_id_restore.get(str(item[0]), str(item[0]))}|{item[1]}|{item[2]}"
+            for item in getattr(lanelet, "opendrive_lane_locations_detailed", set())
+        ]
         if not native_keys and getattr(lanelet, "opendrive_road_id", None) is not None:
-            native_keys = ["|".join(str(getattr(lanelet, attr)) for attr in (
-                "opendrive_road_id", "opendrive_lane_section_id", "opendrive_lane_id"))]
+            raw_road = str(getattr(lanelet, "opendrive_road_id"))
+            native_keys = [
+                f"{road_id_restore.get(raw_road, raw_road)}|{getattr(lanelet, 'opendrive_lane_section_id')}|{getattr(lanelet, 'opendrive_lane_id')}"
+            ]
         if not native_keys and "crosswalk" in kind:
             # The importer models crosswalk objects as lanelets; they are road
             # objects, not additional native driving lanes for these measures.
@@ -688,6 +699,21 @@ def _osm_attributes(root, way):
     return result
 
 
+def _opendrive_signal_value(signal: etree._Element) -> str:
+    raw = signal.get("value", "")
+    if not raw:
+        return ""
+    try:
+        numeric = float(raw)
+    except ValueError:
+        return raw
+    # ASAM OpenDRIVE uses negative sentinel values (e.g. -1 or -1.0e+0) to
+    # indicate "no numeric value" on non-numeric signals such as traffic lights.
+    if numeric < 0 and _opendrive_signal_kind(signal) != "speed_limit":
+        return ""
+    return raw
+
+
 def _opendrive_attributes(root, keys):
     attrs = {}
     elements = native_elements(root, "opendrive")
@@ -706,7 +732,7 @@ def _opendrive_attributes(root, keys):
             if validity and not any(int(v.get("fromLane")) <= int(lane_id) <= int(v.get("toLane")) for v in validity):
                 continue
             signals.append((signal.get("type", ""), signal.get("subtype", ""),
-                            signal.get("value", ""), signal.get("unit", "")))
+                            _opendrive_signal_value(signal), signal.get("unit", "")))
         if signals:
             attrs["signals"] = sorted(signals)
         crossings = [o for o in road.findall("objects/object") if o.get("type") == "crosswalk"]
@@ -736,6 +762,66 @@ def _speed_value(value, default_unit):
     unit = match.group(2) or default_unit
     multiplier = 1 / 3.6 if unit in {"km/h", "kmh", "kph"} else 0.44704 if unit == "mph" else 1.0
     return f"{float(match.group(1)) * multiplier:.4f} m/s"
+
+
+def _attach_standalone_stop_markings(features, root, nodes, ways):
+    """Measure physical unbound markings without inventing regulatory priority."""
+    from shapely.geometry import Polygon
+    from shapely.strtree import STRtree
+
+    referenced = {m.get("ref") for m in root.findall("relation/member[@role='ref_line']")}
+    markings = [
+        (way.get("id"), ways.get(way.get("id"), []))
+        for way in root.findall("way")
+        if _tags(way).get("type") == "stop_line" and way.get("id") not in referenced
+    ]
+    markings = [(key, LineString(points)) for key, points in markings if len(points) >= 2]
+    markings = [(key, line) for key, line in markings if line.length > 1e-9]
+    if not markings:
+        return
+    node_data = {n.get("id"): _tags(n) for n in root.findall("node")}
+    way_data = {w.get("id"): _tags(w) for w in root.findall("way")}
+    way_refs = {w.get("id"): [n.get("ref") for n in w.findall("nd")] for w in root.findall("way")}
+
+    def flat_height(refs):
+        try:
+            heights = [float(node_data[n]["ele"]) for n in refs]
+        except (KeyError, ValueError):
+            return None
+        if heights and all(math.isfinite(z) for z in heights) and max(heights) - min(heights) <= .1:
+            return sum(heights) / len(heights)
+        return None
+
+    index = STRtree([line for _, line in markings])
+    for feature in features:
+        relation = root.find(f"relation[@id='{feature.key}']")
+        lane_layer = _tags(relation).get("layer")
+        lane_height = flat_height([
+            n for m in relation.findall("member") if m.get("role") in {"left", "right"}
+            for n in way_refs.get(m.get("ref"), [])
+        ])
+        polygon = Polygon(feature.left + list(reversed(feature.right)))
+        if not polygon.is_valid:
+            continue
+        axis = LineString(feature.points)
+        # Independently projected shared endpoints can differ by a few ULP.
+        # This is a numeric intersection guard, not the 1 m quality tolerance.
+        numeric_area = polygon.buffer(1e-6)
+        for candidate in index.query(numeric_area, predicate="intersects"):
+            key, line = markings[candidate]
+            marking_layer = way_data[key].get("layer")
+            if marking_layer is not None and lane_layer is not None and marking_layer != lane_layer:
+                continue
+            height = flat_height(way_refs[key])
+            if height is not None and lane_height is not None and abs(height - lane_height) > .25:
+                continue
+            # A touching adjacent lane is not the marked lane. Require an
+            # actual centreline intersection and a majority of the marking.
+            if line.distance(axis) > 1e-6 or numeric_area.intersection(line).length < line.length / 2:
+                continue
+            feature.rules.append({"kind": "stop_line", "value": "", "points": list(line.coords)})
+            feature.attributes.setdefault("rule:stop_line", ["stop_line"])
+            feature.measurements.setdefault("standalone_stop_line_ways", []).append(key)
 
 
 def _lanelet_rules(root, relation, nodes):
@@ -803,12 +889,29 @@ def _opendrive_rules(root, keys, parsed):
                 continue
             p, heading, _, _ = parsed_road.plan_view.calc(s, compute_curvature=False)
             point = (float(p[0] - t * math.sin(heading)), float(p[1] + t * math.cos(heading)))
-            value = signal.get("value", "")
+            value = _opendrive_signal_value(signal)
             if kind == "speed_limit":
                 value = _speed_value(value, signal.get("unit", "m/s"))
             result.append({"kind": kind, "points": [point], "value": value})
         for obj in road.findall("objects/object"):
             if obj.get("type") != "crosswalk":
+                continue
+            # Per ASAM OpenDRIVE, <cornerRoad s="..." t="..."/> vertices are
+            # absolute road coordinates independent of the <object s/t> origin.
+            corner_roads = obj.findall("outlines/outline/cornerRoad") + obj.findall("outline/cornerRoad")
+            if corner_roads:
+                pts = []
+                for cr in corner_roads:
+                    cs, ct = float(cr.get("s", "0")), float(cr.get("t", "0"))
+                    cs_clamped = max(0.0, min(parsed_road.plan_view.length, cs))
+                    cp, chead, _, _ = parsed_road.plan_view.calc(cs_clamped, compute_curvature=False)
+                    pts.append((float(cp[0] - ct * math.sin(chead)), float(cp[1] + ct * math.cos(chead))))
+                s_check = sum(float(cr.get("s", "0")) for cr in corner_roads) / len(corner_roads)
+                if not start - 1e-6 <= s_check <= end + 1e-6:
+                    continue
+                cx = sum(pt[0] for pt in pts) / len(pts)
+                cy = sum(pt[1] for pt in pts) / len(pts)
+                result.append({"kind": "crosswalk", "value": "", "points": [(cx, cy)]})
                 continue
             s, t = float(obj.get("s", "0")), float(obj.get("t", "0"))
             if not start <= s <= end:

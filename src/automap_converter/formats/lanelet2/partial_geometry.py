@@ -9,20 +9,21 @@ from shapely.geometry import LineString, Point
 from shapely.ops import substring
 from shapely.strtree import STRtree
 
-from automap_converter.core.traceability import tags
+from automap_converter.core.traceability import horizontal_crs, tags
 from automap_converter.formats.lanelet2.geometry import orient_boundaries
 from automap_converter.formats.lanelet2.shared_geometry import sort_native_objects
 
 
-def share_partial_boundaries(root, crs, tolerance=0.05, max_repairs=32):
+def share_partial_boundaries(root, crs, tolerance=0.05, max_repairs=32, native_pairs=None):
     """Keep independent tails, split both users and share the verified interval.
 
     No source/ancestor identity or claimed adjacency participates in selection.
     The 5-cm tolerance is the existing numerical geometry tolerance, not a
     licence to weld metres of skew road or different height layers.
     """
-    inverse = Transformer.from_crs(crs, 4326, always_xy=True)
-    forward = Transformer.from_crs(4326, crs, always_xy=True)
+    planar_crs = horizontal_crs(crs)
+    inverse = Transformer.from_crs(planar_crs, 4326, always_xy=True, allow_ballpark=False)
+    forward = Transformer.from_crs(4326, planar_crs, always_xy=True, allow_ballpark=False)
     next_id = min([0] + [int(e.get("id")) for e in root if e.get("id")]) - 1
 
     def allocate():
@@ -32,6 +33,9 @@ def share_partial_boundaries(root, crs, tolerance=0.05, max_repairs=32):
         return value
 
     repaired, evidence, blocked, retries = 0, [], set(), {}
+    # Node ids are never re-used and node coordinates are never edited in place, so
+    # planar position and elevation can be memoised across repair iterations.
+    node_cache: dict[str, tuple[tuple[float, float], float]] = {}
     for _ in range(max_repairs * 6):
         if repaired >= max_repairs:
             break
@@ -39,12 +43,39 @@ def share_partial_boundaries(root, crs, tolerance=0.05, max_repairs=32):
         ways = {w.get("id"): w for w in root.findall("way")}
         lanes = [r for r in root.findall("relation") if tags(r).get("type") == "lanelet"]
 
-        def xy(nid, nodes=nodes):
+        def node_info(nid, nodes=nodes):
+            hit = node_cache.get(nid)
+            if hit is not None:
+                return hit
             node = nodes[nid]
-            data = tags(node)
-            if "local_x" in data and "local_y" in data:
-                return float(data["local_x"]), float(data["local_y"])
-            return forward.transform(float(node.get("lon")), float(node.get("lat")))
+            local_x = local_y = None
+            ele = 0.0
+            for tag in node.findall("tag"):
+                key = tag.get("k")
+                if key == "local_x":
+                    local_x = float(tag.get("v"))
+                elif key == "local_y":
+                    local_y = float(tag.get("v"))
+                elif key == "ele":
+                    ele = float(tag.get("v"))
+            if local_x is not None and local_y is not None:
+                position = (local_x, local_y)
+            else:
+                position = forward.transform(float(node.get("lon")), float(node.get("lat")))
+            node_cache[nid] = (position, ele)
+            return node_cache[nid]
+
+        def xy(nid, node_info=node_info):
+            return node_info(nid)[0]
+
+        way_elevations: dict[str, list[float]] = {}
+
+        def elevations_of(key, ways=ways, node_info=node_info, way_elevations=way_elevations):
+            values = way_elevations.get(key)
+            if values is None:
+                values = [node_info(n.get("ref"))[1] for n in ways[key].findall("nd")]
+                way_elevations[key] = values
+            return values
 
         users = {}
         for lane in lanes:
@@ -63,6 +94,15 @@ def share_partial_boundaries(root, crs, tolerance=0.05, max_repairs=32):
                 if index <= i:
                     continue
                 kb = keys[int(index)]
+                if native_pairs is not None:
+                    def locations(lane, way):
+                        side = next(m.get("role") for m in lane.findall("member") if m.get("ref") == way and m.get("role") in {"left", "right"})
+                        return {(k.replace(",", "|"), side) for k in tags(lane).get("source:opendrive:lane_locations_detailed", "").split(";") if k}
+                    left_keys = set().union(*(locations(l, ka) for l in users[ka]))
+                    right_keys = set().union(*(locations(l, kb) for l in users[kb]))
+                    if not any((a, side_a, b, side_b) in native_pairs or (b, side_b, a, side_a) in native_pairs
+                               for a, side_a in left_keys for b, side_b in right_keys):
+                        continue
                 if (ka, kb) in blocked:
                     continue
                 b = lines[kb]
@@ -73,33 +113,20 @@ def share_partial_boundaries(root, crs, tolerance=0.05, max_repairs=32):
                     for k in ("type", "subtype", "color", "lane_change")
                 ):
                     continue
-                heights = [
-                    sum(
-                        float(tags(nodes[n.get("ref")]).get("ele", "0"))
-                        for n in ways[k].findall("nd")
-                    )
-                    / len(ways[k].findall("nd"))
-                    for k in (ka, kb)
-                ]
+                heights = [sum(elevations_of(k)) / len(elevations_of(k)) for k in (ka, kb)]
                 if any(
-                    max(values) - min(values) > tolerance
-                    for values in (
-                        [
-                            float(tags(nodes[n.get("ref")]).get("ele", "0"))
-                            for n in ways[k].findall("nd")
-                        ]
-                        for k in (ka, kb)
-                    )
+                    max(values) - min(values) > min(tolerance, .05)
+                    for values in (elevations_of(k) for k in (ka, kb))
                 ):
                     continue
-                if abs(heights[0] - heights[1]) > tolerance:
+                if abs(heights[0] - heights[1]) > min(tolerance, .05):
                     continue
                 if (
-                    a.hausdorff_distance(b) <= tolerance
-                    and abs(a.length - b.length) <= 2 * tolerance
+                    abs(a.length - b.length) <= 2 * tolerance
+                    and a.hausdorff_distance(b) <= tolerance
                 ):
                     continue  # The existing whole-object consolidator owns this case.
-                hit = a.intersection(b.buffer(tolerance / 4, cap_style=2))
+                hit = a.intersection(b.buffer(tolerance if native_pairs is not None else tolerance / 4, cap_style=2))
                 parts = (
                     [hit]
                     if hit.geom_type == "LineString"
@@ -109,6 +136,10 @@ def share_partial_boundaries(root, crs, tolerance=0.05, max_repairs=32):
                 if not parts or parts[0].length < max(1.0, 0.25 * min(a.length, b.length)):
                     continue
                 common = parts[0]
+                if native_pairs is not None:
+                    common = LineString([((p.x + q.x) / 2, (p.y + q.y) / 2)
+                                         for p in (common.interpolate(f, normalized=True) for f in [i / 50 for i in range(51)])
+                                         for q in [b.interpolate(b.project(p))]])
                 inset = (0.0, 0.25, 0.5, 1.0, 2.0)[retries.get((ka, kb), 0)]
                 if inset:
                     if common.length - 2 * inset < max(1.0, 0.25 * min(a.length, b.length)):
@@ -133,7 +164,7 @@ def share_partial_boundaries(root, crs, tolerance=0.05, max_repairs=32):
         if chosen is None:
             break
         ka, kb, common = chosen
-        snapshot = [deepcopy(element) for element in root]
+        snapshot = etree.tostring(root)
         safe = True
         shared_refs = []
         for point in common.coords:
@@ -155,10 +186,8 @@ def share_partial_boundaries(root, crs, tolerance=0.05, max_repairs=32):
             if not k.startswith(("source:", "automap:", "lanelet2:")):
                 etree.SubElement(shared, "tag", k=k, v=v)
 
-        def make_way(original, points, endpoint_refs, nodes=nodes):
-            elevations = [
-                float(tags(nodes[n.get("ref")]).get("ele", "0")) for n in original.findall("nd")
-            ]
+        def make_way(original, points, endpoint_refs, node_info=node_info):
+            elevations = [node_info(n.get("ref"))[1] for n in original.findall("nd")]
             elevation = sum(elevations) / len(elevations) if elevations else 0
             refs = []
             for j, point in enumerate(points):
@@ -188,6 +217,7 @@ def share_partial_boundaries(root, crs, tolerance=0.05, max_repairs=32):
                 etree.SubElement(way, "tag", k=k, v=v)
             return wid, refs
 
+        replaced_endpoints: dict[str, str] = {}
         for key in (ka, kb):
             for lane in list(users[key]):
                 original = deepcopy(lane)
@@ -204,6 +234,12 @@ def share_partial_boundaries(root, crs, tolerance=0.05, max_repairs=32):
                     selected.project(Point(p), normalized=True)
                     for p in (common.coords[0], common.coords[-1])
                 )
+                min_piece_len = 0.08
+                if selected.length > 0:
+                    if cuts[0] * selected.length <= min_piece_len:
+                        cuts[0] = 0.0
+                    if (1.0 - cuts[1]) * selected.length <= min_piece_len:
+                        cuts[1] = 1.0
                 bounds = [0] + [f for f in cuts if 1e-6 < f < 1 - 1e-6] + [1]
                 bounds = sorted(set(bounds))
                 center = (
@@ -237,9 +273,24 @@ def share_partial_boundaries(root, crs, tolerance=0.05, max_repairs=32):
                 fractions = [{0: 0, 1: 1}, {0: 0, 1: 1}, {0: 0, 1: 1}]
                 for f in bounds[1:-1]:
                     p = selected.interpolate(f, normalized=True)
-                    a = selected.interpolate(max(0, f - 1e-5), normalized=True)
-                    b = selected.interpolate(min(1, f + 1e-5), normalized=True)
+                    # Cut along the normal to the shared interval `common` itself
+                    # rather than a corner-bisecting tangent on `selected`, so both
+                    # adjacent lanelets get an identical collinear cross-section cap.
+                    # Step slightly inside `common` to avoid tiny buffer overhangs
+                    # at flaring lane-opening corners tilting the cut normal.
+                    margin = min(0.15, common.length * 0.1)
+                    step = min(0.35, common.length * 0.25)
+                    if Point(common.coords[0]).distance(p) <= Point(common.coords[-1]).distance(p):
+                        a = common.interpolate(margin)
+                        b = common.interpolate(min(common.length, margin + step))
+                    else:
+                        a = common.interpolate(max(0.0, common.length - margin - step))
+                        b = common.interpolate(max(0.0, common.length - margin))
                     length = a.distance(b)
+                    if length <= 1e-10:
+                        a = selected.interpolate(max(0, f - 1e-5), normalized=True)
+                        b = selected.interpolate(min(1, f + 1e-5), normalized=True)
+                        length = a.distance(b)
                     if length <= 1e-10:
                         safe = False
                         break
@@ -261,9 +312,14 @@ def share_partial_boundaries(root, crs, tolerance=0.05, max_repairs=32):
                             break
                         point = min(points, key=p.distance)
                         fractions[j][f] = line.project(point, normalized=True)
+                line_lengths = (oriented[0].length, oriented[1].length, center.length)
                 if not safe or any(
-                    any(mapping[y] <= mapping[x] + 1e-8 for x, y in pairwise(bounds))
-                    for mapping in fractions
+                    any(
+                        mapping[y] <= mapping[x] + 1e-8
+                        or (mapping[y] - mapping[x]) * seg_len <= min_piece_len
+                        for x, y in pairwise(bounds)
+                    )
+                    for mapping, seg_len in zip(fractions, line_lengths)
                 ):
                     safe = False
                     break
@@ -290,6 +346,13 @@ def share_partial_boundaries(root, crs, tolerance=0.05, max_repairs=32):
                                 points.reverse()
                             else:
                                 refs = shared_refs
+                            endpoint_snap_tol = max(tolerance, min_piece_len + 0.02)
+                            if part == 0 and original_refs[j][0] != refs[0]:
+                                if Point(xy(original_refs[j][0])).distance(Point(points[0])) <= endpoint_snap_tol:
+                                    replaced_endpoints[original_refs[j][0]] = refs[0]
+                            if part == len(bounds) - 2 and original_refs[j][-1] != refs[-1]:
+                                if Point(xy(original_refs[j][-1])).distance(Point(points[-1])) <= endpoint_snap_tol:
+                                    replaced_endpoints[original_refs[j][-1]] = refs[-1]
                         else:
                             segment = substring(
                                 oriented[j], fractions[j][f0], fractions[j][f1], normalized=True
@@ -328,8 +391,23 @@ def share_partial_boundaries(root, crs, tolerance=0.05, max_repairs=32):
                     etree.SubElement(center_stub, "tag", k="type", v="virtual")
                     wid, _ = make_way(center_stub, list(center_part.coords), (None, None))
                     etree.SubElement(item, "member", type="way", ref=wid, role="centerline")
+        if safe and replaced_endpoints:
+            # Keep adjacent predecessor/successor ways connected when a shared
+            # interval absorbed an original boundary endpoint node.
+            for way_el in root.findall("way"):
+                nds = way_el.findall("nd")
+                if len(nds) < 2:
+                    continue
+                first_ref, last_ref = nds[0].get("ref"), nds[-1].get("ref")
+                new_first = replaced_endpoints.get(first_ref, first_ref)
+                new_last = replaced_endpoints.get(last_ref, last_ref)
+                if new_first != new_last:
+                    if new_first != first_ref:
+                        nds[0].set("ref", new_first)
+                    if new_last != last_ref:
+                        nds[-1].set("ref", new_last)
         if not safe:
-            root[:] = snapshot
+            root[:] = list(etree.fromstring(snapshot))
             attempts = retries.get((ka, kb), 0) + 1
             if attempts >= 5:
                 blocked.add((ka, kb))

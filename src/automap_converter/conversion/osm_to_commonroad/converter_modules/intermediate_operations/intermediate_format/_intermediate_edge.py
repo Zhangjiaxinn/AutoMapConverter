@@ -196,7 +196,8 @@ class Edge:
                                     "lane_index":directed.index(lane)+1}
         else:
             models = [getattr(p.edge, "osm_road_model", {}) for p in parents if p.edge is not None]
-            if models and len(result.osm_source_way_ids) == 1:
-                result.osm_road_model = {**models[0], "connector": True,
+            if models:
+                result.osm_road_model = {**(models[0] if len(result.osm_source_way_ids) == 1 else {}),
+                                        "connector": True,
                                         "forward_lane": bool(next(iter(lane.predecessors)).forward) if lane.predecessors else True}
         return result

@@ -36,6 +36,8 @@ class Signal:
         self._validity_to = None
         self._signal_id = None
         self.user_data = {}
+        # Native signal span is needed when the signal represents a stop line.
+        self.width = None
 
         """
         ###not supported in CommonRoad Signs/Lights###
@@ -43,7 +45,6 @@ class Signal:
         #self._countryRevision = None
 
         self._height = None
-        self._width = None
         self._hOffset = None
         self._pitch = None
         self._roll = None

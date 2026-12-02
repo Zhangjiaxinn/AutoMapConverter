@@ -200,6 +200,32 @@ def write_frame(root, map_format: str, frame: dict) -> None:
         root.insert(0, etree.Comment(FRAME + " " + json.dumps(frame, sort_keys=True)))
 
 
+def horizontal_crs(value):
+    """Select the horizontal component for XY-only operations, retaining datum grids.
+
+    A compound CRS can declare a vertical geoid grid even when no heights are
+    transformed. Select its horizontal CRS structurally; never strip horizontal
+    datum operations or change the original frame metadata.
+    """
+    crs = CRS.from_user_input(value)
+    if not crs.is_compound:
+        return crs
+    horizontal = [c for c in crs.sub_crs_list if c.is_projected or c.is_geographic]
+    if len(horizontal) != 1:
+        raise ValueError("XY conversion requires exactly one horizontal CRS component.")
+
+    def definition_only(value):
+        if isinstance(value, dict):
+            return {key: definition_only(item) for key, item in value.items() if key != "remarks"}
+        if isinstance(value, list):
+            return [definition_only(item) for item in value]
+        return value
+
+    # Some PROJ sub-CRSs retain the original compound PROJ string in remarks.
+    # Rebuilding its structured definition prevents that text reintroducing Z.
+    return CRS.from_json_dict(definition_only(horizontal[0].to_json_dict()))
+
+
 def transform_points(points, source: dict, target: dict):
     if source == target or (
         source.get("kind") == target.get("kind") == "engineering"
@@ -217,8 +243,11 @@ def transform_points(points, source: dict, target: dict):
         raise ValueError(
             "Coordinate frames cannot be reconciled without a declared CRS/engineering-frame identity."
         )
-    transformer = Transformer.from_crs(source["crs"], target["crs"], always_xy=True)
-    result = [transformer.transform(*point[:2]) for point in points]
+    transformer = Transformer.from_crs(
+        horizontal_crs(source["crs"]), horizontal_crs(target["crs"]),
+        always_xy=True, allow_ballpark=False,
+    )
+    result = [transformer.transform(*point[:2], errcheck=True) for point in points]
     if any(not math.isfinite(v) for point in result for v in point):
         raise ValueError("Coordinate transformation produced non-finite coordinates.")
     return result
@@ -317,14 +346,24 @@ def _target_frame(source_root, target_root, source_format, target_format, source
         return result
     if target_format == "opendrive":
         if source_frame["kind"] == "geographic":
-            # This is the exact spherical equirectangular projection used by the writer.
-            first = source_root.find("node")
-            lat, lon = float(first.get("lat")), float(first.get("lon"))
+            # Prefer the exact WGS84 projection written into OpenDRIVE <geoReference>.
+            header = target_root.find("header")
+            geo = (header.findtext("geoReference") or "").strip() if header is not None else ""
+            if geo and geo.upper() != "LOCAL_CARTESIAN":
+                CRS.from_user_input(geo)
+                crs = geo
+            else:
+                first = source_root.find("node")
+                lat, lon = float(first.get("lat")), float(first.get("lon"))
+                crs = (
+                    f"+proj=tmerc +lat_0={lat:.12f} +lon_0={lon:.12f} "
+                    "+k=1 +x_0=0 +y_0=0 +datum=WGS84 +units=m"
+                )
             return {
                 "kind": "projected",
                 "units": "m",
                 "axis": "x,y",
-                "crs": f"+proj=eqc +lat_ts={lat} +lat_0={lat} +lon_0={lon} +R=6371000 +units=m",
+                "crs": crs,
             }
         return source_frame
     if source_format == "opendrive" and source_frame["kind"] == "engineering":
@@ -358,8 +397,25 @@ def annotate_conversion(source: Path, target: Path, source_format: str, target_f
     src_elements = trace_elements(src, source_format)
     primary_source_keys = set(native_elements(src, source_format))
     dst_elements = trace_elements(dst, target_format)
+    road_id_restore = {}
+    if source_format == "opendrive":
+        from automap_converter.formats.opendrive.parser.parser import textual_road_id_map
+
+        road_id_restore = textual_road_id_map(src)
+
+    def _restore_source_key(raw_key: str) -> str:
+        if not road_id_restore:
+            return raw_key
+        if raw_key.startswith("road:"):
+            rid = raw_key[5:]
+            return "road:" + road_id_restore.get(rid, rid)
+        if "|" in raw_key:
+            head, rest = raw_key.split("|", 1)
+            return f"{road_id_restore.get(head, head)}|{rest}"
+        return raw_key
+
     parent_map = {
-        key: _parents(element, source_format, target_format)
+        key: [_restore_source_key(item) for item in _parents(element, source_format, target_format)]
         for key, element in dst_elements.items()
     }
     keys_by_id = {id(e): key for key, e in dst_elements.items()}
@@ -410,7 +466,9 @@ def annotate_conversion(source: Path, target: Path, source_format: str, target_f
             else {}
         )
         selection = (
-            {
+            {"detail_key": data["source:osm:detail_key"]}
+            if source_format == "osm" and data.get("source:osm:detail_key")
+            else {
                 "forward": data.get("source:osm:forward") == "yes",
                 "lane_index": int(data["source:osm:lane_index"]),
             }
@@ -466,7 +524,7 @@ def annotate_conversion(source: Path, target: Path, source_format: str, target_f
         }
         set_extension(element, LINEAGE, payload, opendrive=target_format == "opendrive")
         for tag in list(element.findall("tag")):
-            if tag.get("k") in {"automap:lineage_selectors", "automap:input_key"}:
+            if tag.get("k") in {"automap:lineage_selectors", "automap:input_key", "source:osm:detail_key"}:
                 element.remove(tag)
         if (
             target_format == "lanelet2"
@@ -522,42 +580,65 @@ def annotate_conversion(source: Path, target: Path, source_format: str, target_f
 
 def coordinate_controls(root, map_format: str, frame: dict) -> dict:
     """Check independent native XY and geographic encodings, never fit a target to its source."""
+    def finite_pair(values):
+        try:
+            point = tuple(float(v) for v in values)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return point if all(math.isfinite(v) for v in point) else None
+
     if map_format == "opendrive":
         points = [
-            (float(g.get("x")), float(g.get("y"))) for g in root.findall("road/planView/geometry")
+            finite_pair((g.get("x"), g.get("y"))) for g in root.findall("road/planView/geometry")
         ]
         if not points:
             return {"status": "FAIL", "reason": "No coordinate control points."}
         points = [points[i] for i in sorted({0, len(points) // 2, len(points) - 1})]
         return {
-            "status": "PASS" if all(math.isfinite(v) for p in points for v in p) else "FAIL",
+            "status": "PASS" if all(p is not None for p in points) else "FAIL",
             "method": "Finite native XY controls; frame declared in header; no post-hoc alignment.",
             "controls": points,
         }
     nodes = root.findall("node")
+    if not nodes:
+        return {"status": "FAIL", "reason": "No coordinate control points.", "controls": []}
     nodes = [nodes[i] for i in sorted({0, len(nodes) // 2, len(nodes) - 1})] if nodes else []
     controls = []
     for node in nodes:
         data = tags(node)
-        lonlat = (float(node.get("lon")), float(node.get("lat")))
-        record = {"node": node.get("id"), "lonlat": lonlat}
-        if "local_x" in data and "local_y" in data:
-            xy = (float(data["local_x"]), float(data["local_y"]))
+        raw_geo = (node.get("lon"), node.get("lat"))
+        geo_supplied = any(value is not None and value.strip() for value in raw_geo)
+        lonlat = finite_pair(raw_geo)
+        if lonlat and not (-180 <= lonlat[0] <= 180 and -90 <= lonlat[1] <= 90):
+            lonlat = None
+        local_supplied = "local_x" in data or "local_y" in data
+        xy = finite_pair((data.get("local_x"), data.get("local_y"))) if local_supplied else None
+        record = {"node": node.get("id"), "lonlat": lonlat, "status": "PASS"}
+        if xy is not None:
             record["local_xy"] = xy
-            if frame.get("crs") or frame.get("encoding_crs"):
-                encoded_frame = {"crs": frame.get("crs", frame.get("encoding_crs"))}
+        if (geo_supplied and lonlat is None) or (local_supplied and xy is None):
+            record.update(status="FAIL", reason="Declared coordinates are incomplete, non-finite or invalid.")
+        elif lonlat is None and xy is None:
+            record.update(status="FAIL", reason="No usable geographic or local XY coordinates.")
+        elif lonlat is None:
+            record.update(status="REVIEW", reason="Finite local XY only; geographic encoding cannot be independently checked.")
+        if xy is not None and lonlat is not None:
+            encoding = frame.get("encoding_crs") or frame.get("crs")
+            if encoding:
+                encoded_frame = {"crs": encoding}
                 predicted = transform_points([xy], encoded_frame, {"crs": "EPSG:4326"})[0]
                 record["encoding_error_m"] = abs(Geod(ellps="WGS84").inv(*lonlat, *predicted)[2])
+                if not math.isfinite(record["encoding_error_m"]) or record["encoding_error_m"] > 0.05:
+                    record.update(status="FAIL", reason="Declared XY and geographic encoding disagree.")
         controls.append(record)
-    errors = [c["encoding_error_m"] for c in controls if "encoding_error_m" in c]
     return {
         "status": (
             "FAIL"
-            if any(e > 0.05 for e in errors)
+            if any(c["status"] == "FAIL" for c in controls)
             else "REVIEW"
-            if frame.get("kind") == "engineering"
+            if frame.get("kind") == "engineering" or any(c["status"] == "REVIEW" for c in controls)
             else "PASS"
         ),
-        "method": "Native XY/geographic consistency at first/middle/last node; no fitted alignment.",
+        "method": "Finite native coordinates and independent XY/geographic consistency at first/middle/last node; missing world encoding is REVIEW, never a fabricated origin; no fitted alignment.",
         "controls": controls,
     }

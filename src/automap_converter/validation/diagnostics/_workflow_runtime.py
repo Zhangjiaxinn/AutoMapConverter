@@ -522,7 +522,7 @@ def _convert_osm_to_lanelet2(source_path, target_path, intermediate_dir, extract
 
     if read_detail_layer(source_path, target_path, general_config.proj_string_cr):
         annotate_conversion(source_path, target_path, "osm", "lanelet2")
-        return [{"category": "osm-detail-profile", "status": "PASS", "summary": "Read declared lanelet2-v1 native nodes/ways/lanelets/rules; provenance was not used for reconstruction."}]
+        return [{"category": "osm-detail-profile", "status": "PASS", "summary": "Read declared lanelet2-v1 road-relative custom detail tags (zero extra canvas geometry); provenance was not used for reconstruction."}]
     old_extract_sublayer = osm_config.EXTRACT_SUBLAYER
     old_main_highways = dict(osm_config.ACCEPTED_HIGHWAYS_MAINLAYER)
     configured_sublayer = {
@@ -553,12 +553,15 @@ def _convert_osm_to_lanelet2(source_path, target_path, intermediate_dir, extract
         for key in (
             "INTERSECTION_DISTANCE", "INTERSECTION_DISTANCE_SUBLAYER",
             "INTERSECTION_CROPPING_WITH_RESPECT_TO_ROADS", "MERGE_DISTANCE",
+            "REMOVE_UNCONNECTED_LANELETS", "LOAD_TUNNELS",
         )
     }
     osm_config.INTERSECTION_DISTANCE = 0.0
     osm_config.INTERSECTION_DISTANCE_SUBLAYER = 0.0
     osm_config.INTERSECTION_CROPPING_WITH_RESPECT_TO_ROADS = False
     osm_config.MERGE_DISTANCE = 0.0
+    osm_config.REMOVE_UNCONNECTED_LANELETS = False
+    osm_config.LOAD_TUNNELS = True
     try:
         scenario = osm_to_commonroad(str(source_path))
     finally:

@@ -12,7 +12,7 @@ from lxml import etree
 from pyproj import Transformer
 from shapely.geometry import LineString
 
-from automap_converter.core.traceability import tags
+from automap_converter.core.traceability import horizontal_crs, tags
 from automap_converter.formats.lanelet2.geometry import orient_boundaries
 from automap_converter.formats.lanelet2.shared_geometry import (
     consolidate_shared_geometry,
@@ -34,7 +34,7 @@ def materialize_boundaries(source, target, crs):
     native = parse_opendrive(source)
     tree = etree.parse(str(target))
     root = tree.getroot()
-    inverse = Transformer.from_crs(crs, 4326, always_xy=True)
+    inverse = Transformer.from_crs(horizontal_crs(crs), 4326, always_xy=True, allow_ballpark=False)
     next_id = (
         min([0] + [int(e.get("id")) for e in root if isinstance(e.tag, str) and e.get("id")]) - 1
     )
@@ -84,6 +84,8 @@ def materialize_boundaries(source, target, crs):
                 max(active, key=lambda record: record.start_pos).use_type if active else "unknown"
             )
             for lane in section.all_lanes:
+                if getattr(lane, "pedestrian_crossing", False):
+                    native_classes[f"{road.id}|{index}|{lane.id}"] = "crosswalk"
                 if lane.type == "driving" and road_type == "motorway":
                     native_classes[f"{road.id}|{index}|{lane.id}"] = "highway"
     skipped = {}
@@ -101,18 +103,6 @@ def materialize_boundaries(source, target, crs):
         if not road.driving_direction:
             skipped[str(road.id)] = "LHT geometry retained from established importer"
             continue
-        headings = [
-            road.plan_view.calc(float(s), compute_curvature=False)[1]
-            for s in np.linspace(0, road.plan_view.length, 20)
-        ]
-        if any(
-            abs(math.atan2(math.sin(h - headings[0]), math.cos(h - headings[0]))) > 0.01
-            for h in headings
-        ):
-            skipped[str(road.id)] = (
-                "curved geometry requires joint station fitting; retained without forced welding"
-            )
-            continue
         if any(l.has_border_record for s in road.lanes.lane_sections for l in s.all_lanes):
             skipped[str(road.id)] = (
                 "native border-polynomial geometry retained from established importer"
@@ -124,7 +114,9 @@ def materialize_boundaries(source, target, crs):
             end = sections[index + 1].sPos if index + 1 < len(sections) else road.plan_view.length
             if end <= start:
                 continue
-            events = {start, end}
+            s_lo = start + 0.1 * (end - start)
+            s_hi = start + 0.9 * (end - start)
+            events = {start, end, s_lo, s_hi}
             events.update(
                 start + w.start_pos
                 for lane in section.all_lanes
@@ -140,6 +132,8 @@ def materialize_boundaries(source, target, crs):
             for a, b in zip(sorted(events), sorted(events)[1:]):
                 stations.update(np.linspace(a, b, max(2, math.ceil((b - a) / 0.25) + 1)))
             stations = sorted(stations)
+            idx_lo = min(range(len(stations)), key=lambda i: abs(stations[i] - s_lo))
+            idx_hi = min(range(len(stations)), key=lambda i: abs(stations[i] - s_hi))
             boundaries = {0: []}
             ordered = [
                 sorted(section.left_lanes, key=lambda l: abs(l.id)),
@@ -182,6 +176,8 @@ def materialize_boundaries(source, target, crs):
                         (road.id, index, previous),
                         (road.id, index, lane.id),
                         reverse,
+                        idx_lo,
+                        idx_hi,
                     )
                     lane_types[f"{road.id}|{index}|{lane.id}"] = lane.type
                     previous = lane.id
@@ -207,14 +203,27 @@ def materialize_boundaries(source, target, crs):
                 tag.set("v", native_classes[keys[0]])
         if len(keys) != 1 or keys[0] not in lane_geometry:
             continue
-        left, right, inner_key, outer_key, reverse = lane_geometry[keys[0]]
+        left, right, inner_key, outer_key, reverse, idx_lo, idx_hi = lane_geometry[keys[0]]
+        from automap_converter.conversion.lanelet2_to_opendrive.reference_geometry import strip_cell_quality
+        centers = (np.asarray(left) + np.asarray(right)) / 2
+        tangents = np.gradient(centers, axis=0)
+        tangents /= np.maximum(np.linalg.norm(tangents, axis=1)[:, None], 1e-12)
+        area, invalid = strip_cell_quality(left, right, tangents)
+        if area > 1e-8 or invalid:
+            skipped[keys[0]] = "current native lane strip folds; not forcibly welded"
+            continue
         subtype = {
             "driving": "road",
+            "bidirectional": "road",
             "bus": "bus_lane",
             "biking": "bicycle_lane",
             "shoulder": "shoulder",
             "border": "border",
             "sidewalk": "walkway",
+            "offRamp": "exit",
+            "exit": "exit",
+            "onRamp": "entry",
+            "entry": "entry",
         }.get(lane_types[keys[0]])
         if keys[0] in native_classes:
             subtype = native_classes[keys[0]]
@@ -260,19 +269,62 @@ def materialize_boundaries(source, target, crs):
             for f in (0.25, 0.35, 0.5, 0.65, 0.75)
         ):
             continue
+        # Skip splitting tiny lanes (< 1.5 m) into 3 microscopic caps, which
+        # shreds short curb/roundabout connector strips into ~0.02-0.15 m slivers.
+        if min(LineString(left).length, LineString(right).length) < 1.5:
+            continue
         # Keep the established native importer's connected end caps. Jointly
         # sampled interiors become shared objects; finite skew tails stay as
         # separate connected lanelets rather than being welded across metres.
-        fractions = (0.1, 0.9)
+        # Slice left/right at identical native station indices so curved roads
+        # never create skewed cross-section seams between cap and middle pieces.
+        n_pts = len(left)
+        k0_canon = idx_lo
+        k1_canon = idx_hi
+        k0_dir = (n_pts - 1) - k1_canon if reverse else k0_canon
+        k1_dir = (n_pts - 1) - k0_canon if reverse else k1_canon
         middle = []
-        for points in (left, right):
-            line = LineString(points)
-            middle.append(
-                [
-                    tuple(line.interpolate(f, normalized=True).coords[0])
-                    for f in np.linspace(*fractions, max(3, len(points) - 2))
-                ]
+        cap_native = [[], []]
+        if n_pts >= 4 and 0 < k0_canon < k1_canon < n_pts - 1:
+            raw_mid_n = k1_canon - k0_canon + 1
+            max_len = max(LineString(left).length, LineString(right).length)
+            mid_n = (
+                raw_mid_n
+                if raw_mid_n <= 400
+                else min(raw_mid_n, max(400, math.ceil(0.8 * max_len / 1.0) + 1))
             )
+            mid_idx = (
+                list(range(k0_canon, k1_canon + 1))
+                if mid_n == raw_mid_n
+                else sorted(set(int(v) for v in np.round(np.linspace(k0_canon, k1_canon, mid_n))))
+            )
+            for idx_side, points in enumerate((left, right)):
+                canonical_full = list(reversed(points)) if reverse else list(points)
+                canon_mid = [canonical_full[idx] for idx in mid_idx]
+                middle.append(list(reversed(canon_mid)) if reverse else canon_mid)
+                c0 = list(points[: k0_dir + 1])
+                c2 = list(points[k1_dir:])
+                for cap_list, target_slot in ((c0, 0), (c2, 1)):
+                    if len(cap_list) > 60:
+                        c_idx = sorted(set(int(v) for v in np.round(np.linspace(0, len(cap_list) - 1, 60))))
+                        cap_list = [cap_list[idx] for idx in c_idx]
+                    cap_native[target_slot].append(cap_list)
+        else:
+            fractions = (0.1, 0.9)
+            for points in (left, right):
+                line = LineString(points)
+                raw_mid_n = max(3, len(points) - 2)
+                mid_n = (
+                    raw_mid_n
+                    if raw_mid_n <= 400
+                    else min(raw_mid_n, max(400, math.ceil(0.8 * line.length / 1.0) + 1))
+                )
+                middle.append(
+                    [
+                        tuple(line.interpolate(f, normalized=True).coords[0])
+                        for f in np.linspace(*fractions, mid_n)
+                    ]
+                )
         middle_refs = []
         for key, points in zip((inner_key, outer_key), middle):
             canonical = list(reversed(points)) if reverse else points
@@ -298,13 +350,32 @@ def materialize_boundaries(source, target, crs):
                     points = middle[i]
                 else:
                     line = old[i][1]
-                    fs = np.linspace(0, 0.1, 4) if part == 0 else np.linspace(0.9, 1, 4)
-                    points = [tuple(line.interpolate(f, normalized=True).coords[0]) for f in fs]
+                    native_cap = cap_native[0 if part == 0 else 1][i] if cap_native[0] else None
+                    old_ep = line.coords[0] if part == 0 else line.coords[-1]
+                    nat_ep = (native_cap[0] if part == 0 else native_cap[-1]) if native_cap else None
+                    if native_cap and math.dist(old_ep, nat_ep) <= 0.05:
+                        points = list(native_cap)
+                    else:
+                        cap_n = min(60, max(4, math.ceil(0.1 * line.length / 1.0) + 1))
+                        fs = np.linspace(0, 0.1, cap_n) if part == 0 else np.linspace(0.9, 1, cap_n)
+                        points = [tuple(line.interpolate(f, normalized=True).coords[0]) for f in fs]
                     if part == 0:
+                        points[0] = tuple(old_ep)
                         points[-1] = middle[i][0]
+                        if len(points) > 2:
+                            points = [points[0]] + [
+                                pt for pt in points[1:-1]
+                                if math.dist(pt, points[0]) > 0.05 and math.dist(pt, points[-1]) > 0.05
+                            ] + [points[-1]]
                         endpoints = (old[i][0][0], middle_refs[i][1][0])
                     else:
                         points[0] = middle[i][-1]
+                        points[-1] = tuple(old_ep)
+                        if len(points) > 2:
+                            points = [points[0]] + [
+                                pt for pt in points[1:-1]
+                                if math.dist(pt, points[0]) > 0.05 and math.dist(pt, points[-1]) > 0.05
+                            ] + [points[-1]]
                         endpoints = (middle_refs[i][1][-1], old[i][0][-1])
                     wid = way(("cap", keys[0], part, role), points, endpoints)
                 parts.append(points)
@@ -330,9 +401,15 @@ def materialize_boundaries(source, target, crs):
             wid = way(("center", keys[0], part), center)
             etree.SubElement(item, "member", type="way", ref=wid, role="centerline")
         repaired += 1
+    from automap_converter.formats.lanelet2.road_semantics import restore_semantics
+    restore_semantics(etree.parse(str(source)).getroot(), root, native, crs)
     stats = consolidate_shared_geometry(root)
     from automap_converter.formats.lanelet2.partial_geometry import share_partial_boundaries
 
+    from automap_converter.formats.lanelet2.road_semantics import native_adjacencies
+    current_pairs = native_adjacencies(etree.parse(str(source)).getroot())
+    if current_pairs:
+        stats["guided_shared_intervals"] = share_partial_boundaries(root, crs, tolerance=.5, native_pairs=current_pairs)
     stats.update(share_partial_boundaries(root, crs))
     stats["after_interval_consolidation"] = consolidate_shared_geometry(root)
     referenced = {

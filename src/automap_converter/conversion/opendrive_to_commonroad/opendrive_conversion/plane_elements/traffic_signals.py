@@ -1,5 +1,6 @@
 import logging
 import enum
+import math
 from typing import Dict, List, Optional, Set, Tuple, Union
 
 import numpy as np
@@ -217,6 +218,14 @@ def assign_traffic_signals_to_road(
                     tdir = TrafficLightDirection.STRAIGHT
                 else:
                     tdir = TrafficLightDirection.ALL
+            elif str(signal.type) == "1000011":
+                subtype_str = str(signal.subtype)
+                if subtype_str == "10":
+                    tdir = TrafficLightDirection.LEFT
+                elif subtype_str == "20":
+                    tdir = TrafficLightDirection.RIGHT
+                elif subtype_str == "30":
+                    tdir = TrafficLightDirection.STRAIGHT
             lanes = (
                 lanes
                 if traffic_light_lanes.get(signal.signal_id) is None
@@ -230,6 +239,8 @@ def assign_traffic_signals_to_road(
             )  # TODO remove for new CR-Format
             road.add_traffic_light((traffic_light, lanes, signal.s))
             traffic_light.opendrive_signal_key = f"{road.id}|signal|{signal.signal_id}"
+            traffic_light.opendrive_signal_type = str(signal.type) if signal.type is not None else ""
+            traffic_light.opendrive_signal_subtype = str(signal.subtype) if signal.subtype is not None else "-1"
             traffic_lights.append(traffic_light)
     return traffic_lights, traffic_signs, stop_lines
 
@@ -246,31 +257,42 @@ def calculate_stop_line_position(
     :param tangent: tangent value as calculated in the get_traffic_signals function
     :return: Positions of the stop line
     """
-    total_width = 0
-    for lane_section in lane_sections:
-        for lane in lane_section.all_lanes:
-            # Stop line width only depends on drivable lanes
-            if lane.id != 0 and lane.type in ["driving", "onRamp", "offRamp", "exit", "entry"]:
-                for width in lane.widths:
-                    # Calculating total width of stop line
-                    coefficients = width.polynomial_coefficients
-                    lane_width = (
-                        coefficients[0]
-                        + coefficients[1] * signal.s
-                        + coefficients[2] * signal.s**2
-                        + coefficients[3] * signal.s**3
-                    )
+    normal = np.array([-np.sin(tangent), np.cos(tangent)])
+    declared_width = getattr(signal, "width", None)
+    if declared_width is not None:
+        declared_width = float(declared_width)
+        if not math.isfinite(declared_width) or declared_width < 0:
+            raise ValueError("Invalid native stop-line width")
+    if declared_width is not None and declared_width > 0:
+        # A native stop-line signal with a width is located at its centre.
+        half = float(declared_width) * normal / 2
+        return position - half, position + half
 
-                    total_width += lane_width
-    position_1 = position
-    # Calculating second point of stop line using trigonometry
-    position_2 = np.array(
-        [
-            position[0] - total_width * np.cos(tangent + np.pi / 2),
-            position[1] - total_width * np.sin(tangent + np.pi / 2),
-        ]
-    )
-    return position_1, position_2
+    active = [section for section in lane_sections if section.sPos <= signal.s]
+    if not active:
+        raise ValueError("Stop-line station has no active lane section")
+    section = max(active, key=lambda item: item.sPos)
+    station = signal.s - section.sPos
+    lower, upper = getattr(signal, "validity_from", None), getattr(signal, "validity_to", None)
+    total_width = 0.0
+    for lane in section.all_lanes:
+        if lane.id == 0 or lane.type not in {"driving", "onRamp", "offRamp", "exit", "entry", "bus", "biking"}:
+            continue
+        if lower is not None and upper is not None and (lower, upper) != (0, 0) and not min(lower, upper) <= lane.id <= max(lower, upper):
+            continue
+        widths = [width for width in lane.widths if width.start_offset <= station]
+        if not widths:
+            continue
+        width = max(widths, key=lambda item: item.start_offset)
+        ds = station - width.start_offset
+        value = sum(c * ds**i for i, c in enumerate(width.polynomial_coefficients))
+        if not math.isfinite(value) or value < 0:
+            raise ValueError("Invalid active lane width at stop-line station")
+        total_width += value
+    if total_width <= 0:
+        raise ValueError("Stop-line width cannot be inferred from active valid lanes")
+    # For legacy signals without an explicit span, retain the boundary anchor.
+    return position, position - total_width * normal
 
 
 def get_traffic_signal_references(

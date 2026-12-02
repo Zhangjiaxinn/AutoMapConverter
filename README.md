@@ -20,22 +20,21 @@ reproducible regression execution.
 
 ## Development Status
 
-AutoMapConverter `1.0` identifies the conversion-code baseline published in
-commit [`f02092c`](https://github.com/Zhangjiaxinn/AutoMapConverter/commit/f02092c63e6b6fb56cb7f07b56dd9c8fd8aa3ea9)
-on 2026-11-10. It supports seven map-conversion workflows through unified
-Python/CLI interfaces and structured diagnostics.
-
-The `1.0` version identifier was assigned on 2026-11-23 without changing that
-baseline's conversion code. Subsequent local research changes are not included
-in this version. Known conversion limitations remain documented in the
-diagnostics and test reports.
+AutoMapConverter `1.0` supports seven map-conversion workflows across
+Lanelet2, OpenDRIVE, OpenStreetMap (OSM) and one-way Lanelet2-to-Raster
+GeoTIFF output through unified Python/CLI interfaces and structured
+diagnostics. Default OSM exports use the `lanelet2-v1` profile (with `public`
+mode selectable via YAML configuration) for lossless lane-level round-trip
+exchange without adding non-highway boundary ways.
 
 ### Repository Timeline
 
-- [x] **2026-11-23:** Assigned version `1.0` to the public 2026-11-10 code
-  baseline; updated package metadata and version documentation only.
-- [x] **2026-11-10:** Published the conversion-code baseline now designated
-  `1.0` (`f02092c`).
+- [x] **2026-12-01:** Finalized AutoMapConverter `1.0` conversion core with
+  full OpenDRIVE/Lanelet2/OSM geometry, topology, crosswalk and traffic-signal
+  repairs, default `lanelet2-v1` OSM profile, and full 3-round acceptance
+  verification.
+- [x] **2026-11-23:** Designated the public repository release as version `1.0`.
+- [x] **2026-11-10:** Published the conversion-code baseline (`f02092c`).
 - [x] **2026-09:** Released AutoMapConverter `0.1.0` with six vector conversion
   routes, Lanelet2 semantic rasterization, unified Python/CLI interfaces,
   structured diagnostics, Docker runtime and regression CI.

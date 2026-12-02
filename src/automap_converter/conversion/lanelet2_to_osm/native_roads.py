@@ -8,12 +8,14 @@ import numpy as np
 from pyproj import Transformer
 from shapely.geometry import LineString
 
+from automap_converter.core.config.general_config import general_config
+from automap_converter.core.traceability import horizontal_crs
 from automap_converter.formats.lanelet2.osm_model import Node, Relation, RelationMember, Way
 
 from .lane_profiles import _boundaries
 
 NONMOTOR = {"walkway", "pedestrian", "crosswalk", "bicycle_lane", "bike_lane"}
-NONROAD = {"border", "shoulder", "median"}
+NONROAD = {"border", "shoulder", "road_shoulder", "median"}
 
 
 def export_native_roads(converter):
@@ -41,13 +43,17 @@ def export_native_roads(converter):
                     graph.add_edge(key, other)
     frame = getattr(source, "coordinate_frame", {})
     crs = frame.get("crs") or frame.get("encoding_crs")
+    if frame.get("kind") == "engineering" and not crs:
+        # Use the same declared synthetic encoding as the detail writer/audit,
+        # not a second geographic-origin approximation for local coordinates.
+        crs = general_config.proj_string_cr
     if frame.get("kind") == "geographic":
         crs = None
-    inverse = Transformer.from_crs(crs, 4326, always_xy=True) if crs else None
+    inverse = Transformer.from_crs(horizontal_crs(crs), 4326, always_xy=True, allow_ballpark=False) if crs else None
 
     def lonlat(point):
         if inverse:
-            return inverse.transform(*point)
+            return inverse.transform(*point, errcheck=True)
         return (
             converter._xy_origin_lon + point[0] / converter._xy_m_per_deg_lon,
             converter._xy_origin_lat + point[1] / converter._xy_m_per_deg_lat,
@@ -196,13 +202,31 @@ def export_native_roads(converter):
             connections.append((i, end_a, j, number, other_number))
     endpoint_nodes = {}
     for component in nx.connected_components(endpoint_graph):
-        points = [roads[i]["coords"][0 if end == 0 else -1] for i, end in component]
-        point = tuple(np.mean(points, axis=0))
-        nid = converter._node_id_gen.next()
-        lon, lat = lonlat(point)
-        output.add_node(Node(nid, lat, lon))
-        for i, end in component:
-            endpoint_nodes[(i, end)] = nid
+        comp_list = list(component)
+        points = [roads[i]["coords"][0 if end == 0 else -1] for i, end in comp_list]
+        mean_pt = tuple(np.mean(points, axis=0))
+        kept_shared = []
+        detached = []
+        for (i, end), ep in zip(comp_list, points):
+            road_len = LineString(roads[i]["coords"]).length
+            road_w = float(roads[i]["tags"].get("width", "3.0"))
+            dist = math.hypot(ep[0] - mean_pt[0], ep[1] - mean_pt[1])
+            if dist > road_w / 2.0 + 0.45 and road_len < 2.5 * dist:
+                detached.append(((i, end), ep))
+            else:
+                kept_shared.append(((i, end), ep))
+        if kept_shared:
+            shared_pt = tuple(np.mean([ep for _, ep in kept_shared], axis=0))
+            nid = converter._node_id_gen.next()
+            lon, lat = lonlat(shared_pt)
+            output.add_node(Node(nid, lat, lon))
+            for key_end, _ in kept_shared:
+                endpoint_nodes[key_end] = nid
+        for key_end, ep in detached:
+            nid = converter._node_id_gen.next()
+            lon, lat = lonlat(ep)
+            output.add_node(Node(nid, lat, lon))
+            endpoint_nodes[key_end] = nid
     for i, road in enumerate(roads):
         refs = [endpoint_nodes[(i, 0)]]
         for point in road["coords"][1:-1]:

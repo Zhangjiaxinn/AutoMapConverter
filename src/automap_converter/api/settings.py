@@ -20,7 +20,7 @@ class RuntimeSettings:
 
     lanelet2_routing_enrichment: bool = True
     osm_extract_sublayer: bool = True
-    osm_profile: str = "public"
+    osm_profile: str = "lanelet2-v1"
     opendrive_version: str = "1.6.1"
     raster_resolution_m: float = 0.5
     raster_padding_m: float = 5.0
@@ -121,7 +121,7 @@ def load_runtime_settings(config_path: str | Path | None = None) -> RuntimeSetti
     raster = _mapping(root.get("raster"), "raster")
     stage1 = _mapping(root.get("stage1"), "stage1")
     diagnostics = _mapping(root.get("diagnostics"), "diagnostics")
-    osm_profile = conversion.get("osm_profile", "public")
+    osm_profile = conversion.get("osm_profile", "lanelet2-v1")
     if not isinstance(osm_profile, str) or osm_profile not in {"public", "lanelet2-v1"}:
         raise ValueError("conversion.osm_profile must be 'public' or 'lanelet2-v1'.")
     return RuntimeSettings(

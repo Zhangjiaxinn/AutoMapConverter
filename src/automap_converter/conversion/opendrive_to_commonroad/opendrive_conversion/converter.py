@@ -151,7 +151,7 @@ class OpenDriveConverter:
                         if (
                             light[1][0] <= lane.id
                             and lane.id <= light[1][1]
-                            and width.start_offset < light[2]
+                            and width.start_offset <= light[2]
                         ):
                             plane_group.traffic_lights.append(light[0])
                     for sign in cr_traffic_signs:
@@ -243,7 +243,7 @@ class OpenDriveConverter:
                 width.idx,
                 mark_idx,
             ),
-            type_=lane.type,
+            type_="crosswalk" if getattr(lane, "pedestrian_crossing", False) else lane.type,
             length=width.length,
             border_group=border_group,
             speed=lane.speed,

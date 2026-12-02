@@ -10,6 +10,13 @@ def local_boundary_hit(boundary, normal, origin):
         else [part for part in getattr(intersection, "geoms", []) if isinstance(part, Point)]
     )
     if not points:
+        coords = getattr(boundary, "coords", None)
+        if coords and len(coords) >= 2:
+            for coord in (coords[0], coords[-1]):
+                ep = Point(coord)
+                if normal.distance(ep) <= 1e-3:
+                    points.append(ep)
+    if not points:
         return None
     hit = min(points, key=origin.distance)
     # A missed oblique port must not become a hit on the far side of a loop.

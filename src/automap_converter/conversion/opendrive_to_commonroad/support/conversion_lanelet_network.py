@@ -7,7 +7,7 @@ from typing import Dict, List, Optional, Set, Tuple
 import numpy as np
 import shapely
 from commonroad.scenario.intersection import Intersection, IntersectionIncomingElement
-from commonroad.scenario.lanelet import LaneletNetwork, StopLine
+from commonroad.scenario.lanelet import LaneletNetwork, LaneletType, StopLine
 from commonroad.scenario.traffic_light import TrafficLight
 from commonroad.scenario.traffic_sign import TrafficSign
 from pyproj import Transformer
@@ -282,9 +282,21 @@ class ConversionLaneletNetwork(LaneletNetwork):
         a lane merges into another lane or splits from another lane.
         """
         # Condition for lane merge:
-        # left and right vertices at end or beginning are the same
+        # left and right vertices at end or beginning are the same.
+        # Non-driving roadside lanes (border/sidewalk/bicycle/crosswalk) tapering
+        # to zero width do not merge into motor-vehicle driving lanes; moving
+        # their borders corrupts lateral shared boundaries across the whole road.
+        non_driving_types = {
+            LaneletType.BORDER,
+            LaneletType.SIDEWALK,
+            LaneletType.BICYCLE_LANE,
+            LaneletType.CROSSWALK,
+        }
         js_targets = []
         for lanelet in self.lanelets:
+            ll_types = set(lanelet.lanelet_type or set())
+            if ll_types and ll_types.issubset(non_driving_types):
+                continue
             lanelet_split, lanelet_join = False, False
             if not lanelet.predecessor and np.allclose(
                 lanelet.left_vertices[0], lanelet.right_vertices[0], rtol=0
@@ -941,19 +953,11 @@ class ConversionLaneletNetwork(LaneletNetwork):
         for traffic_light in traffic_lights:
             id_for_adding = set()
             for lanelet in self.lanelets:
-                if (
-                    traffic_light.traffic_light_id in lanelet.traffic_lights
-                    and lanelet.lanelet_id in incoming_lanelet_ids
-                ):
+                if traffic_light.traffic_light_id in lanelet.traffic_lights:
+                    # Keep the explicit road/lane validity binding directly so
+                    # traffic lights placed on junction connecting roads are not
+                    # stripped or orphaned when incoming lanelets are full.
                     id_for_adding.add(lanelet.lanelet_id)
-                elif (
-                    traffic_light.traffic_light_id in lanelet.traffic_lights
-                    and lanelet.lanelet_id not in incoming_lanelet_ids
-                ):
-                    lanelet.traffic_lights = set()
-                    for pre in lanelet.predecessor:
-                        if pre in incoming_lanelet_ids:
-                            id_for_adding.add(pre)
             if len(id_for_adding) == 0:
                 min_distance = float("inf")
                 for lanelet in incoming_lanelet_ids:

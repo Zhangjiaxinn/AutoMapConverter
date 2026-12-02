@@ -2,15 +2,17 @@
 
 ## 1.0
 
-- Code baseline: commit `f02092c63e6b6fb56cb7f07b56dd9c8fd8aa3ea9`, published
-  on 2026-11-10.
-- Version designation: 2026-11-23. Updated `pyproject.toml`, `README.md` and
-  this changelog to identify that existing baseline as version `1.0`.
-- No conversion code, evaluation logic, test maps or generated results changed
-  in this version-designation commit. Subsequent local research changes are
-  not included.
-- Preserved the earlier `0.1.0` history and known limitations; assigning this
-  version identifier does not change the earlier publication history.
+- Maintained package version `1.0`.
+- Completed native geometry, topology, crosswalk surface, traffic-signal
+  placement and coordinate-frame accuracy fixes across OpenDRIVE, Lanelet2 and
+  OpenStreetMap (OSM) bidirectional pipelines.
+- Set `conversion.osm_profile` default to `lanelet2-v1` (preserving `public`
+  mode as a configurable option) with `<= 255 B` tag compliance and zero
+  non-highway boundary ways.
+- Fixed one-way `Lanelet2 -> Raster` boundary orientation and projected CRS
+  preservation.
+- Expanded unit regression coverage and verified 3-round cross-conversion
+  consistency across all supported vector format pairs.
 
 ## 0.1.0 - Previous Version
 

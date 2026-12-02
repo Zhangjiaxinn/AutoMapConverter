@@ -31,20 +31,27 @@ def geometry(path):
     )
 
 
-def test_profile_has_native_roles_and_no_source_reconstruction_payload(tmp_path):
+def test_profile_has_zero_extra_canvas_geometry_and_no_source_snapshot(tmp_path):
     source, middle, target = [tmp_path / n for n in ("source.osm", "middle.osm", "target.osm")]
     make_two_lanes(source)
     export_profile(source, middle, tmp_path / "first")
     root = etree.parse(str(middle)).getroot()
     selected = declared_lanes(root)
     assert selected
-    assert len(root.xpath("relation[tag[@k='type' and @v='lanelet']]")) == 2
+    # Zero extra canvas geometry: only public highway ways and their own nodes exist.
+    ways = root.findall("way")
+    assert len(ways) == 1
+    assert all(tags(w).get("highway") for w in ways)
+    public_node_ids = {nd.get("ref") for w in ways for nd in w.findall("nd")}
+    assert {n.get("id") for n in root.findall("node")} == public_node_ids
+    assert not root.xpath("relation[tag[@k='type' and @v='lanelet']]")
     assert not root.xpath(
         ".//tag[@k='automap:osm_road_model' or @k='automap:od_speeds' or @k='endpoint_start']"
     )
     assert not root.xpath(
         "relation[tag[@v='automap:lane_profile' or @v='automap:road_relative_geometry']]"
     )
+    assert all(len(t.get("k").encode()) <= 255 and len(t.get("v").encode()) <= 255 for t in root.findall(".//tag"))
     unavailable = source.with_suffix(".unavailable")
     source.rename(unavailable)
     convert_osm_to_lanelet2(middle, target, tmp_path / "second")
@@ -55,7 +62,9 @@ def test_profile_has_native_roles_and_no_source_reconstruction_payload(tmp_path)
     assert sorted(f.kind for f in features) == ["road", "shoulder"]
 
 
-def test_profile_provenance_removal_and_boundary_mutation(tmp_path):
+def test_profile_provenance_removal_and_road_relative_mutation(tmp_path):
+    from automap_converter.formats.osm.lanelet_profile import _read_detail_tags, _write_detail_tags
+
     a, b, c, d = [tmp_path / n for n in ("a.osm", "b.osm", "c.osm", "d.osm")]
     make_two_lanes(a)
     export_profile(a, b, tmp_path / "first")
@@ -64,25 +73,27 @@ def test_profile_provenance_removal_and_boundary_mutation(tmp_path):
     root = tree.getroot()
     for tag in list(root.findall(".//tag")):
         key = tag.get("k", "")
-        if key.startswith(("source:", "lanelet2:", "automap:chunk", "automap:lineage")):
+        if key.startswith(("source:", "automap:chunk", "automap:lineage")) or key in {"lanelet2:lanelet_ids"}:
             tag.getparent().remove(tag)
     tree.write(str(b))
     convert_osm_to_lanelet2(b, d, tmp_path / "no_provenance")
     assert geometry(c) == geometry(d)
-    selected = declared_lanes(root)
-    for kind, key in selected:
-        if kind == "node":
-            node = root.find(f"node[@id='{key}']")
-            node.set("lat", str(float(node.get("lat")) + 0.00005))
-    tree.write(str(b))
-    with pytest.raises(ValueError, match="geometry conflicts"):
-        convert_osm_to_lanelet2(b, d, tmp_path / "inconsistent")
+    # Moving the public highway nodes moves all reconstructed lanes & shoulders together.
     for node in root.findall("node"):
-        if ("node", node.get("id")) not in selected:
-            node.set("lat", str(float(node.get("lat")) + 0.00005))
+        node.set("lat", str(float(node.get("lat")) + 0.00005))
     tree.write(str(b))
     convert_osm_to_lanelet2(b, d, tmp_path / "moved")
     assert geometry(c) != geometry(d)
+    # Pushing detail offsets far away from the public road axis must be rejected.
+    way = root.find("way")
+    detail = _read_detail_tags(way)
+    for bdef in detail["boundaries"].values():
+        for pt in bdef["points"]:
+            pt[1] += 10.0
+    _write_detail_tags(way, detail)
+    tree.write(str(b))
+    with pytest.raises(ValueError, match="geometry conflicts"):
+        convert_osm_to_lanelet2(b, d, tmp_path / "inconsistent")
 
 
 def test_bad_profile_is_rejected_not_silently_restored(tmp_path):
@@ -93,9 +104,9 @@ def test_bad_profile_is_rejected_not_silently_restored(tmp_path):
     declaration = next(
         r
         for r in tree.getroot().findall("relation")
-        if tags(r).get("type") == "automap:map_profile"
+        if tags(r).get("type") == "detail_profile"
     )
-    declaration.find("tag[@k='automap:profile']").set("v", "unknown-v999")
+    declaration.find("tag[@k='profile']").set("v", "unknown-v999")
     tree.write(str(b))
     with pytest.raises(ValueError, match="Unsupported OSM detail profile"):
         convert_osm_to_lanelet2(b, tmp_path / "c.osm", tmp_path / "bad")
@@ -113,7 +124,7 @@ def test_public_width_conflict_is_rejected_not_overridden(tmp_path):
         convert_osm_to_lanelet2(b, tmp_path / "c.osm", tmp_path / "bad")
 
 
-def test_active_public_speed_conflict_is_rejected(tmp_path):
+def test_public_speed_is_not_duplicated_and_edits_drive_reconstruction(tmp_path):
     a, b = tmp_path / "a.osm", tmp_path / "b.osm"
     make_two_lanes(a)
     tree = etree.parse(str(a))
@@ -135,36 +146,44 @@ def test_active_public_speed_conflict_is_rejected(tmp_path):
     tree.write(str(a))
     export_profile(a, b, tmp_path / "first")
     tree = etree.parse(str(b))
+    assert not tree.xpath("/osm/relation[tag[@k='subtype' and @v='speed_limit']]")
     speed = tree.getroot().find(".//way/tag[@k='maxspeed:lanes']")
     assert speed is not None
     speed.set("v", "30")
     tree.write(str(b))
-    with pytest.raises(ValueError, match="speed conflicts"):
-        convert_osm_to_lanelet2(b, tmp_path / "c.osm", tmp_path / "bad")
+    convert_osm_to_lanelet2(b, tmp_path / "c.osm", tmp_path / "changed")
+    restored = etree.parse(str(tmp_path / "c.osm"))
+    assert restored.xpath("/osm/relation/tag[@k='sign_type' and @v='30 km/h']")
 
 
 @pytest.mark.parametrize("problem", ["dangling", "duplicate_tag", "duplicate_id"])
 def test_invalid_native_objects_in_profile_are_rejected(tmp_path, problem):
+    from automap_converter.formats.osm.lanelet_profile import _read_detail_tags, _write_detail_tags
+
     a, b = tmp_path / "a.osm", tmp_path / "b.osm"
     make_two_lanes(a)
     export_profile(a, b, tmp_path / "first")
     tree = etree.parse(str(b))
     root = tree.getroot()
-    lane = root.xpath("relation[tag[@k='type' and @v='lanelet']]")[0]
+    way = root.find("way")
     if problem == "dangling":
-        lane.find("member[@role='left']").set("ref", "999999999")
+        detail = _read_detail_tags(way)
+        detail["lanes"][0]["left"] = "missing_boundary"
+        _write_detail_tags(way, detail)
     elif problem == "duplicate_tag":
-        etree.SubElement(lane, "tag", k="type", v="lanelet")
+        etree.SubElement(way, "tag", k="highway", v="unclassified")
     else:
-        etree.SubElement(root, "relation", id=lane.get("id"))
+        etree.SubElement(root, "way", id=way.get("id"))
     tree.write(str(b))
     with pytest.raises(ValueError):
         convert_osm_to_lanelet2(b, tmp_path / "c.osm", tmp_path / "bad")
 
 
-def test_profile_is_an_explicit_configuration_not_the_public_default(tmp_path):
-    assert current_runtime_settings().osm_profile == "public"
+def test_profile_defaults_to_lanelet2_v1_and_allows_public_opt_in(tmp_path):
+    assert current_runtime_settings().osm_profile == "lanelet2-v1"
     config = tmp_path / "profile.yaml"
+    config.write_text("conversion:\n  osm_profile: public\n")
+    assert load_runtime_settings(config).osm_profile == "public"
     config.write_text("conversion:\n  osm_profile: lanelet2-v1\n")
     assert load_runtime_settings(config).osm_profile == "lanelet2-v1"
     config.write_text("conversion:\n  osm_profile: unknown\n")

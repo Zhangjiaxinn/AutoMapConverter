@@ -111,21 +111,16 @@ def _sample_line(line: LineString, count: int) -> list[tuple[float, float]]:
     ]
 
 
+from automap_converter.formats.lanelet2.geometry import orient_boundaries
+
+
 def _aligned_boundaries(
     left_coords: Sequence[tuple[float, float]],
     right_coords: Sequence[tuple[float, float]],
 ) -> tuple[LineString, LineString]:
     left = LineString(left_coords)
     right = LineString(right_coords)
-    same = Point(left.coords[0]).distance(Point(right.coords[0])) + Point(left.coords[-1]).distance(
-        Point(right.coords[-1])
-    )
-    opposite = Point(left.coords[0]).distance(Point(right.coords[-1])) + Point(
-        left.coords[-1]
-    ).distance(Point(right.coords[0]))
-    if opposite < same:
-        right = LineString(list(right.coords)[::-1])
-    return left, right
+    return orient_boundaries(left, right)
 
 
 def _derived_centerline(left: LineString, right: LineString) -> tuple[LineString, float]:
@@ -187,7 +182,15 @@ def _projection(
         missing = sorted(referenced_nodes.difference(raw_nodes))
         raise ValueError(f"Lanelet ways reference {len(missing)} missing or invalid nodes.")
 
-    if all(item[2] is not None and item[3] is not None for item in required):
+    from automap_converter.core.traceability import read_frame
+
+    frame = read_frame(root, "lanelet2")
+    has_real_geo = (
+        frame.get("kind") in {"geographic", "projected"}
+        and all(math.isfinite(item[0]) and math.isfinite(item[1]) for item in required)
+        and any(abs(item[0]) > 1e-4 or abs(item[1]) > 1e-4 for item in required)
+    )
+    if not has_real_geo and all(item[2] is not None and item[3] is not None for item in required):
         return (
             {
                 node_id: (float(values[2]), float(values[3]))

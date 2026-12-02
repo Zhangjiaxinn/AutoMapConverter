@@ -35,6 +35,32 @@ def _parse_lanelet2(input_file: PathLike, lanelet_conf: Lanelet2Config):
     from automap_converter.core.traceability import read_frame, document_id
     root = etree.parse(str(input_file)).getroot()
     result = Lanelet2Parser(root, lanelet_conf).parse()
+    from automap_converter.formats.lanelet2.road_semantics import FIELDS
+    allowed = {"road:" + field for field in FIELDS}
+    for relation in root.findall("relation"):
+        lane = result.way_relations.get(relation.get("id"))
+        if lane is not None:
+            lane.tag_dict.update({t.get("k"): t.get("v") for t in relation.findall("tag") if t.get("k") in allowed})
+    for element in root.findall("node"):
+        node = result.nodes.get(element.get("id"))
+        if node is not None:
+            node.tag_dict = {
+                t.get("k"): t.get("v")
+                for t in element.findall("tag")
+                if t.get("k")
+                in {
+                    "highway",
+                    "crossing",
+                    "crossing:signals",
+                    "crossing:markings",
+                    "traffic_signals",
+                    "direction",
+                    "ele",
+                    "road:restriction",
+                    "road:from_group",
+                    "road:to_group",
+                }
+            }
     result.coordinate_frame = read_frame(root, "lanelet2", fallback_id=document_id(Path(input_file)))
     return result
 

@@ -160,6 +160,7 @@ class Lanelet2OpendriveConverter:
         # They prevent road-level link writing from guessing "outgoing roads"
         # only because a road happens to touch a connectingRoad.
         self.connecting_road_to_incoming: Dict[int, int] = {}
+        self.connecting_road_to_incomings: Dict[int, Set[int]] = defaultdict(set)
         self.connecting_road_to_outgoing: Dict[int, int] = {}
         self.junction_to_incoming_roads: Dict[int, Set[int]] = defaultdict(set)
         self.junction_to_outgoing_roads: Dict[int, Set[int]] = defaultdict(set)
@@ -264,10 +265,17 @@ class Lanelet2OpendriveConverter:
 
         self.construct_multipolygons()
 
+        from automap_converter.formats.lanelet2.road_semantics import append_controls, append_native_adjacencies
+        append_controls(self.root, self.nodes, lambda node: self.get_node_xy(str(node.id_)))
+        append_native_adjacencies(self)
+
         self.reference_geometry_report = smooth_generated_roads(
             self.root, self.road_groups, self.get_oriented_lanelet_boundaries
         )
         LOGGER.info("Continuous OpenDRIVE geometry: %s", self.reference_geometry_report)
+
+        from automap_converter.formats.opendrive.crossing_surfaces import append_crossing_surfaces
+        append_crossing_surfaces(self)
 
         self.finalize(file_path_out)
 
@@ -374,6 +382,86 @@ class Lanelet2OpendriveConverter:
                     if pred in self.lanelets and not self.id_dict.get(pred, False):
                         queue.append(pred)
 
+    def _is_valid_lateral_neighbor(
+        self,
+        current: WayRelation,
+        candidate: WayRelation,
+        left: bool,
+        road_lanes: List[WayRelation],
+    ) -> bool:
+        """Return True only when candidate is a non-overlapping same-direction lateral lane."""
+        if not self.is_same_direction(current, candidate):
+            return False
+        cand_left = str(candidate.left_way)
+        cand_right = str(candidate.right_way)
+        cand_pair = {cand_left, cand_right}
+        # An overlapping branching lanelet that shares its exact (left, right)
+        # way pair with sibling lanelets must be treated symmetrically as its
+        # own road rather than arbitrarily attaching one sibling laterally.
+        pair_counts = getattr(self, "_boundary_pair_counts", None)
+        if pair_counts is None:
+            pair_counts = defaultdict(int)
+            for ll in self.lanelets.values():
+                pair_counts[frozenset((str(ll.left_way), str(ll.right_way)))] += 1
+            self._boundary_pair_counts = pair_counts
+        if (
+            pair_counts[frozenset(cand_pair)] > 1
+            or pair_counts[frozenset((str(current.left_way), str(current.right_way)))] > 1
+        ):
+            return False
+        for existing in road_lanes:
+            ex_left = str(existing.left_way)
+            ex_right = str(existing.right_way)
+            if {ex_left, ex_right} == cand_pair:
+                return False
+            # Same-direction parallel lanes in one road have distinct left ways and
+            # distinct right ways (lane[i].left == lane[i+1].right); sharing the
+            # same-side way means the two lanelets branch/overlap on the same side.
+            if cand_left == ex_left or cand_right == ex_right:
+                return False
+        cur_left, cur_right = self.get_oriented_lanelet_boundaries(current)
+        cand_left_pts, cand_right_pts = self.get_oriented_lanelet_boundaries(candidate)
+        if (
+            len(cur_left) < 2
+            or len(cur_right) < 2
+            or len(cand_left_pts) < 2
+            or len(cand_right_pts) < 2
+        ):
+            return True
+        cur_cl = LineString(cur_left).interpolate(0.5, normalized=True)
+        cur_cr = LineString(cur_right).interpolate(0.5, normalized=True)
+        cand_cl = LineString(cand_left_pts).interpolate(0.5, normalized=True)
+        cand_cr = LineString(cand_right_pts).interpolate(0.5, normalized=True)
+        cur_mx, cur_my = (cur_cl.x + cur_cr.x) * 0.5, (cur_cl.y + cur_cr.y) * 0.5
+        cand_mx, cand_my = (cand_cl.x + cand_cr.x) * 0.5, (cand_cl.y + cand_cr.y) * 0.5
+        tx = (cur_left[-1][0] - cur_left[0][0]) + (cur_right[-1][0] - cur_right[0][0])
+        ty = (cur_left[-1][1] - cur_left[0][1]) + (cur_right[-1][1] - cur_right[0][1])
+        tnorm = math.hypot(tx, ty)
+        if tnorm <= 1e-9:
+            return True
+        nx, ny = -ty / tnorm, tx / tnorm
+        lateral = (cand_mx - cur_mx) * nx + (cand_my - cur_my) * ny
+        if not (lateral > 1e-4 if left else lateral < -1e-4):
+            return False
+        # An OpenDRIVE <road> shares one planar cross-section cap at s=0 and s=L
+        # across all lateral lanes. If a candidate lane's start/end cap is
+        # longitudinally staggered (>5 cm) relative to the current lane's cap
+        # line, keep it as its own road instead of clipping/stretching its end.
+        for end_idx in (0, -1):
+            cx = cur_left[end_idx][0] - cur_right[end_idx][0]
+            cy = cur_left[end_idx][1] - cur_right[end_idx][1]
+            clen = math.hypot(cx, cy)
+            if clen <= 1e-6:
+                continue
+            # Unit normal to current lane's cross-section cap (longitudinal axis).
+            lx, ly = cy / clen, -cx / clen
+            cand_outer = cand_left_pts[end_idx] if left else cand_right_pts[end_idx]
+            cur_shared = cur_left[end_idx] if left else cur_right[end_idx]
+            stagger = abs((cand_outer[0] - cur_shared[0]) * lx + (cand_outer[1] - cur_shared[1]) * ly)
+            if stagger > 0.05:
+                return False
+        return True
+
     def extend_road(
         self,
         current: WayRelation,
@@ -393,7 +481,8 @@ class Lanelet2OpendriveConverter:
         function uses adjacent_left/adjacent_right first and only falls back to
         left_neighbors/right_neighbors.
 
-        Direction check is performed geometrically to avoid adding reverse-direction lanes into the same road.
+        Direction and non-overlap checks are performed geometrically and by boundary
+        role to avoid stacking overlapping/branching or reverse lanes into one road.
         """
         if left:
             candidates = list(current.adjacent_left) or list(current.left_neighbors)
@@ -414,7 +503,7 @@ class Lanelet2OpendriveConverter:
 
             next_lanelet = self.lanelets[next_id]
 
-            if not self.is_same_direction(current, next_lanelet):
+            if not self._is_valid_lateral_neighbor(current, next_lanelet, left, road_lanes):
                 continue
 
             if append:
@@ -1011,6 +1100,7 @@ class Lanelet2OpendriveConverter:
         # Reset connector state and explicit junction-role maps. Existing road
         # geometry remains unchanged until final chains are decided and applied.
         self.connecting_road_to_incoming.clear()
+        self.connecting_road_to_incomings.clear()
         self.connecting_road_to_outgoing.clear()
         self.junction_to_incoming_roads.clear()
         self.junction_to_outgoing_roads.clear()
@@ -1070,19 +1160,12 @@ class Lanelet2OpendriveConverter:
             if not members:
                 continue
 
-            # Keep merging conservative for lane ids: all longitudinal sections must
-            # have the same lateral lane count. If not, keep only the start road as
-            # the connector representative for now; full multi-laneSection chain
-            # merging can be added later.
+            # Keep each distinct longitudinal road group as its own OpenDRIVE road
+            # instead of collapsing sequential source lanelets into one single-section
+            # lane (which fuses distinct lane identities and causes station shifts).
             if len(members) > 1:
-                lane_counts = {len(self.road_groups[rid].road_lanes) for rid in members}
-                if len(lane_counts) == 1:
-                    if not self.merge_road_group_chain(members):
-                        members = [members[0]]
-                        chain["members"] = members
-                else:
-                    members = [members[0]]
-                    chain["members"] = members
+                members = [members[0]]
+                chain["members"] = members
 
         # Rebuild topology after any physical chain merge. This is needed before
         # assigning junction ids and before road links are written.
@@ -1130,6 +1213,7 @@ class Lanelet2OpendriveConverter:
 
                 if isinstance(incoming, int):
                     self.connecting_road_to_incoming[rep_id] = incoming
+                    self.connecting_road_to_incomings[rep_id].add(incoming)
                     self.junction_to_incoming_roads[junction_id].add(incoming)
                     self.incoming_road_to_junction[incoming] = junction_id
 
@@ -1205,15 +1289,13 @@ class Lanelet2OpendriveConverter:
                 # connections where road_id is the incomingRoad and some connector
                 # road currently belongs to the same old junction.
                 connectors_to_move = []
-                for conn_id, incoming_id in sorted(self.connecting_road_to_incoming.items()):
-                    if incoming_id != road_id:
+                for conn_id, conn_group in sorted(self.road_groups.items()):
+                    if conn_group.is_removed or not conn_group.is_connecting_road:
                         continue
-                    conn_group = self.road_groups.get(conn_id)
-                    if conn_group is None or conn_group.is_removed:
+                    if conn_group.junction_id != old_junction_id:
                         continue
-                    if not conn_group.is_connecting_road:
-                        continue
-                    if conn_group.junction_id == old_junction_id:
+                    incomings = self.connecting_road_to_incomings.get(conn_id, set())
+                    if road_id == self.connecting_road_to_incoming.get(conn_id) or road_id in incomings:
                         connectors_to_move.append(conn_id)
 
                 if not connectors_to_move:
@@ -1262,8 +1344,11 @@ class Lanelet2OpendriveConverter:
                 continue
             junction_id = group.junction_id
 
-            incoming = self.connecting_road_to_incoming.get(conn_id)
-            if isinstance(incoming, int):
+            incoming_set = set(self.connecting_road_to_incomings.get(conn_id, set()))
+            primary_incoming = self.connecting_road_to_incoming.get(conn_id)
+            if isinstance(primary_incoming, int):
+                incoming_set.add(primary_incoming)
+            for incoming in sorted(incoming_set):
                 self.junction_to_incoming_roads[junction_id].add(incoming)
                 old = self.incoming_road_to_junction.get(incoming)
                 if old is not None and old != junction_id:
@@ -1582,6 +1667,7 @@ class Lanelet2OpendriveConverter:
                         conn_group.junction_id = junction_id
                         if isinstance(incoming_id, int):
                             self.connecting_road_to_incoming[conn_id] = incoming_id
+                            self.connecting_road_to_incomings[conn_id].add(incoming_id)
                             self.junction_to_incoming_roads[junction_id].add(incoming_id)
                             self.incoming_road_to_junction[incoming_id] = junction_id
                         self.connecting_road_to_outgoing[conn_id] = out_id
@@ -1642,6 +1728,7 @@ class Lanelet2OpendriveConverter:
                     conn_group.is_connecting_road = True
                     conn_group.junction_id = junction_id
                     self.connecting_road_to_incoming[conn_id] = incoming_id
+                    self.connecting_road_to_incomings[conn_id].add(incoming_id)
                     self.connecting_road_to_outgoing[conn_id] = out_id
                     self.junction_to_incoming_roads[junction_id].add(incoming_id)
                     self.incoming_road_to_junction[incoming_id] = junction_id
@@ -2093,6 +2180,12 @@ class Lanelet2OpendriveConverter:
 
     def are_road_groups_direction_continuous(self, a: RoadGroup, b: RoadGroup) -> bool:
         """Return True when two road groups have roughly continuous reference-line direction."""
+        semantic_groups = [
+            {lane.tag_dict.get("road:group") for lanes in (getattr(group, "longitudinal_road_lanes", None) or [getattr(group, "road_lanes", [])]) for lane in lanes}
+            for group in (a, b)
+        ]
+        if any(values - {None} for values in semantic_groups) and semantic_groups[0] != semantic_groups[1]:
+            return False
         if len(a.ref_points) < 2 or len(b.ref_points) < 2:
             return False
         if self.distance(a.ref_points[-1], b.ref_points[0]) > 0.2:
@@ -2500,16 +2593,40 @@ class Lanelet2OpendriveConverter:
 
             junction_id = conn_group.junction_id
 
-            # OpenDRIVE junction.connection represents incomingRoad -> connectingRoad.
-            # Use the explicit incoming map recorded during chain construction.
-            # Do not infer incoming roads from conn_group.predecessors, because after
-            # chain shrinking/restoration, ordinary neighboring roads can remain
-            # adjacent to a connector without being the junction's incoming road.
-            pred_id = self.connecting_road_to_incoming.get(conn_road_id)
-            if pred_id is None:
-                pred_id = self._pick_best_direct_predecessor(conn_group)
+            incoming_ids: List[int] = []
+            primary_pred = self.connecting_road_to_incoming.get(conn_road_id)
+            if primary_pred is not None:
+                incoming_ids.append(primary_pred)
+            for extra_pred in sorted(self.connecting_road_to_incomings.get(conn_road_id, set())):
+                if extra_pred not in incoming_ids:
+                    incoming_ids.append(extra_pred)
+            # Include all ordinary predecessor roads that enter this junction
+            # through conn_road_id (e.g. overlapping/converging entry branches
+            # or a single-successor approach entering an already-assigned connector).
+            for cand_pred in sorted(conn_group.predecessors):
+                if cand_pred in incoming_ids:
+                    continue
+                cand_group = self.road_groups.get(cand_pred)
+                if cand_group is None or cand_group.is_removed or cand_group.is_connecting_road:
+                    continue
+                cand_junc = self.incoming_road_to_junction.get(cand_pred)
+                if cand_junc == junction_id:
+                    incoming_ids.append(cand_pred)
+                elif cand_junc is None and cand_group.successors and all(
+                    self.road_groups.get(s) is not None
+                    and self.road_groups[s].is_connecting_road
+                    and self.road_groups[s].junction_id == junction_id
+                    for s in cand_group.successors
+                ):
+                    self.incoming_road_to_junction[cand_pred] = junction_id
+                    self.junction_to_incoming_roads[junction_id].add(cand_pred)
+                    incoming_ids.append(cand_pred)
+            if not incoming_ids:
+                best = self._pick_best_direct_predecessor(conn_group)
+                if best is not None:
+                    incoming_ids.append(best)
 
-            if pred_id is not None:
+            for pred_id in incoming_ids:
                 pred_group = self.road_groups.get(pred_id)
                 if pred_group is not None and not pred_group.is_connecting_road:
                     junction_to_connections[junction_id].append((pred_id, conn_road_id, "start"))
@@ -2831,6 +2948,7 @@ class Lanelet2OpendriveConverter:
             self.outgoing_road_to_junction[back_id] = junction_id
         if incoming_id is not None and junction_id is not None:
             self.connecting_road_to_incoming[road_id] = incoming_id
+            self.connecting_road_to_incomings[road_id].add(incoming_id)
             self.junction_to_incoming_roads[junction_id].add(incoming_id)
             self.incoming_road_to_junction[incoming_id] = junction_id
 
@@ -3219,6 +3337,11 @@ class Lanelet2OpendriveConverter:
                 )
                 continue
 
+            if subtype == "speed_limit" and self._is_virtual_speed_limit_regulatory(reg):
+                # Virtual speed limits represent native OpenDRIVE <lane><speed>
+                # declarations (written in _write_lanes) without a physical sign.
+                continue
+
             point = self._get_regulatory_reference_point(reg)
 
             for road_id in sorted(road_ids):
@@ -3527,7 +3650,17 @@ class Lanelet2OpendriveConverter:
                 continue
 
             point = self.polyline_midpoint(pts)
-            road_id, s, t = self._find_nearest_candidate_road_st(point, road_ids)
+            way_candidate_roads = set(road_ids)
+            referring_reg_ids = [reg_id]
+            for other_reg_id, other_reg in self.regulatory_elements.items():
+                other_key = str(other_reg_id)
+                if way_id in {str(x) for x in (getattr(other_reg, "refers", []) or [])}:
+                    way_candidate_roads.update(
+                        self.regulatory_to_roads.get(other_key, set())
+                    )
+                    if other_key != reg_id:
+                        referring_reg_ids.append(other_key)
+            road_id, s, t = self._find_nearest_candidate_road_st(point, way_candidate_roads)
             if road_id is None:
                 continue
             group = self.road_groups.get(road_id)
@@ -3537,6 +3670,11 @@ class Lanelet2OpendriveConverter:
             country, signal_type, signal_subtype = self._map_way_to_signal_type(
                 way, force_traffic_light=True
             )
+            validity_lanes: List[int] = []
+            for r_key in referring_reg_ids:
+                for lid in self._get_regulatory_lane_validity(r_key, road_id):
+                    if lid not in validity_lanes:
+                        validity_lanes.append(lid)
             signal_id = self._unique_xml_id(f"way_{way_id}_{road_id}", written_signal_ids)
             signal_el = self._add_signal_to_road(
                 group,
@@ -3550,7 +3688,7 @@ class Lanelet2OpendriveConverter:
                 dynamic=self._configured_signal_mapping("traffic_light")["dynamic"],
                 value=self._get_way_signal_value(way),
                 unit=self._get_way_signal_unit(way),
-                lane_ids=self._get_regulatory_lane_validity(reg_id, road_id),
+                lane_ids=validity_lanes,
             )
             self._append_user_data(signal_el, "lanelet2:regulatory_element", reg_id)
             self._append_lanelet2_metadata(signal_el, "way", way_id, way.tag_dict)
@@ -3662,6 +3800,11 @@ class Lanelet2OpendriveConverter:
             way = self.ways.get(way_id)
             points = self.get_way_points(way_id)
             if way is None or len(points) < 2:
+                continue
+            if (
+                str(way.tag_dict.get("type", "")).lower() == "virtual"
+                or str(way.tag_dict.get("virtual", "")).lower() in {"yes", "true", "1"}
+            ):
                 continue
             midpoint = self.polyline_midpoint(points)
             road_id, s, t = self._find_nearest_candidate_road_st(midpoint, road_ids)
@@ -3872,18 +4015,20 @@ class Lanelet2OpendriveConverter:
     def _find_nearest_candidate_road_st(
         self, point: Point2D, road_ids: Set[int]
     ) -> Tuple[Optional[int], float, float]:
-        best: Optional[Tuple[float, int, float, float]] = None
+        best: Optional[Tuple[float, float, int, float, float]] = None
         for road_id in sorted(road_ids):
             group = self.road_groups.get(road_id)
             if group is None or group.road_xml is None or not group.ref_points:
                 continue
             s, t = self.project_point_to_polyline(point, group.ref_points)
-            candidate = (abs(t), road_id, s, t)
+            ref_pt = self.point_at_s(group.ref_points, s)
+            dist = math.hypot(point[0] - ref_pt[0], point[1] - ref_pt[1])
+            candidate = (dist, abs(t), road_id, s, t)
             if best is None or candidate < best:
                 best = candidate
         if best is None:
             return None, 0.0, 0.0
-        return best[1], best[2], best[3]
+        return best[2], best[3], best[4]
 
     def _insert_root_controller(self, controller_el: etree._Element) -> None:
         """Insert root controllers before junctions to preserve OpenDRIVE XML order."""
@@ -4239,6 +4384,19 @@ class Lanelet2OpendriveConverter:
         )
         return configured["country"], configured["type"], configured["subtype"]
 
+    def _is_virtual_speed_limit_regulatory(self, reg) -> bool:
+        if str(reg.tag_dict.get("virtual", "")).lower() in {"yes", "true", "1"}:
+            return True
+        refers = [str(x) for x in (getattr(reg, "refers", []) or [])]
+        if not refers:
+            return False
+        referred_ways = [self.ways.get(wid) for wid in refers]
+        referred_ways = [w for w in referred_ways if w is not None]
+        return bool(referred_ways) and all(
+            str(w.tag_dict.get("virtual", "")).lower() in {"yes", "true", "1"}
+            for w in referred_ways
+        )
+
     def _map_way_to_signal_type(
         self, way: Lanelet2Way, force_traffic_light: bool = False
     ) -> Tuple[str, str, str]:
@@ -4246,6 +4404,10 @@ class Lanelet2OpendriveConverter:
         way_subtype = str(way.tag_dict.get("subtype", "")).lower()
         if force_traffic_light or way_type == "traffic_light" or way_subtype == "traffic_light":
             configured = self._configured_signal_mapping("traffic_light")
+            explicit_type = str(way.tag_dict.get("signal_type", "")).strip()
+            if explicit_type:
+                explicit_subtype = str(way.tag_dict.get("signal_subtype", "-1")).strip() or "-1"
+                return configured["country"], explicit_type, explicit_subtype
             return configured["country"], configured["type"], configured["subtype"]
 
         # Lanelet2 country-specific signs commonly use forms such as de206,
@@ -4785,6 +4947,14 @@ class Lanelet2OpendriveConverter:
     # XML writing helpers
     # ---------------------------------------------------------------------
 
+    def _local_tmerc_proj4(self) -> str:
+        return (
+            "+proj=tmerc "
+            f"+lat_0={self.origin_lat:.12f} +lon_0={self.origin_lon:.12f} "
+            f"+k=1 +x_0={self.origin_local_x:.6f} +y_0={self.origin_local_y:.6f} "
+            "+datum=WGS84 +units=m"
+        )
+
     def _create_opendrive_root(self) -> etree._Element:
         root = etree.Element("OpenDRIVE")
 
@@ -4805,12 +4975,7 @@ class Lanelet2OpendriveConverter:
 
         if self.origin_lat is not None and self.origin_lon is not None:
             geo_reference = etree.SubElement(header, "geoReference")
-            geo_reference.text = (
-                "+proj=tmerc "
-                f"+lat_0={self.origin_lat:.12f} +lon_0={self.origin_lon:.12f} "
-                f"+k=1 +x_0={self.origin_local_x:.6f} +y_0={self.origin_local_y:.6f} "
-                "+datum=WGS84 +units=m"
-            )
+            geo_reference.text = self._local_tmerc_proj4()
 
         return root
 
@@ -5093,17 +5258,23 @@ class Lanelet2OpendriveConverter:
         lanelets: Sequence[WayRelation],
     ) -> None:
         """Record every source lanelet and boundary way represented by one ODR lane."""
-        if len(lanelets) == 1:
-            for rid in lanelets[0].regulatory_elements or []:
-                rule = self.regulatory_elements.get(str(rid))
-                if rule is not None and rule.tag_dict.get("subtype") == "speed_limit":
-                    value = self._get_signal_value(rule)
-                    if value:
-                        etree.SubElement(
-                            lane_el, "speed", sOffset="0", max=value,
-                            unit=self._get_signal_unit(rule) or "km/h",
-                        )
-                        break
+        from automap_converter.formats.lanelet2.road_semantics import append_lane_semantics
+        append_lane_semantics(lane_el, lanelets)
+        if lanelets:
+            lane_speeds = []
+            for lanelet in lanelets:
+                found = None
+                for rid in lanelet.regulatory_elements or []:
+                    rule = self.regulatory_elements.get(str(rid))
+                    if rule is not None and rule.tag_dict.get("subtype") == "speed_limit":
+                        value = self._get_signal_value(rule)
+                        if value:
+                            found = (value, self._get_signal_unit(rule) or "km/h")
+                            break
+                lane_speeds.append(found)
+            if lane_speeds and all(s is not None for s in lane_speeds) and len(set(lane_speeds)) == 1:
+                value, unit = lane_speeds[0]
+                etree.SubElement(lane_el, "speed", sOffset="0", max=value, unit=unit)
         self._append_user_data(lane_el, "lanelet2:source_kind", "lanelet")
         for field in ("subtype", "location"):
             values = {l.tag_dict.get(field) for l in lanelets if l.tag_dict.get(field)}
@@ -5208,11 +5379,26 @@ class Lanelet2OpendriveConverter:
         if subtype in {"bicycle_lane", "bike_lane"}:
             return "biking"
 
-        if subtype in {"shoulder", "border"}:
-            return subtype
+        if subtype in {"shoulder", "road_shoulder"}:
+            return "shoulder"
+
+        if subtype == "border":
+            return "border"
 
         if subtype in {"bus_lane"}:
             return "bus"
+
+        if subtype in {"exit", "exit_ramp", "off_ramp"}:
+            return "offRamp"
+
+        if subtype in {"entry", "access_ramp", "on_ramp"}:
+            return "onRamp"
+
+        one_way = str(
+            lanelet.tag_dict.get("one_way:vehicle", lanelet.tag_dict.get("one_way", ""))
+        ).strip().lower()
+        if subtype in {"", "road", "highway"} and one_way in {"no", "false", "0"}:
+            return "bidirectional"
 
         if location in {"nonurban", "urban"}:
             return self.default_lane_type
@@ -5716,21 +5902,32 @@ class Lanelet2OpendriveConverter:
         return self.latlon_to_xy(lat, lon)
 
     def latlon_to_xy(self, lat: float, lon: float) -> Point2D:
-        """
-        Simple local equirectangular projection.
-
-        This is enough for first-version conversion/debugging.
-        Later it can be replaced by pyproj using geoReference.
+        """Project WGS84 lat/lon using the exact local WGS84 Transverse Mercator CRS
+        declared in OpenDRIVE <geoReference> (zero ballpark datum mismatch).
         """
         if self.origin_lat is None or self.origin_lon is None:
             self.origin_lat = lat
             self.origin_lon = lon
 
-        r = 6371000.0
-        lat0 = math.radians(self.origin_lat)
-        x = r * math.radians(lon - self.origin_lon) * math.cos(lat0)
-        y = r * math.radians(lat - self.origin_lat)
-        return x, y
+        key = (
+            self.origin_lat,
+            self.origin_lon,
+            self.origin_local_x,
+            self.origin_local_y,
+        )
+        if getattr(self, "_latlon_transformer_key", None) != key:
+            from pyproj import Transformer
+
+            self._latlon_transformer = Transformer.from_crs(
+                "EPSG:4326",
+                self._local_tmerc_proj4(),
+                always_xy=True,
+                allow_ballpark=False,
+            )
+            self._latlon_transformer_key = key
+
+        x, y = self._latlon_transformer.transform(lon, lat, errcheck=True)
+        return float(x), float(y)
 
     def get_way_points(self, way_id: str) -> List[Point2D]:
         way = self.ways.get(str(way_id))

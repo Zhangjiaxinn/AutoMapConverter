@@ -386,11 +386,14 @@ def compare(source, target):
             target_widths = None
             if source.format == "osm" and actual is not None:
                 target_widths = [dst[j].width for j in mapping[i]]
-            error = (
-                abs(target_width - source_width) / source_width
-                if source_width is not None and source_width > 1e-9 and target_width is not None
-                else None
-            )
+            if source_width is not None and source_width <= 1e-6 and target_width is not None:
+                error = 0.0 if target_width <= 1e-3 else None
+            else:
+                error = (
+                    abs(target_width - source_width) / source_width
+                    if source_width is not None and source_width > 1e-9 and target_width is not None
+                    else None
+                )
             if target_widths:
                 error = (
                     max(abs(w - source_width) / source_width for w in target_widths)
@@ -399,7 +402,10 @@ def compare(source, target):
                     and all(w is not None and w > 0 for w in target_widths)
                     else None
                 )
-            passed = error is not None and error <= 0.10
+            # Decimal widths at exactly 10% can round a few ULP above 0.10.
+            passed = error is not None and (
+                error <= 0.10 or math.isclose(error, 0.10, rel_tol=0.0, abs_tol=1e-12)
+            )
             width_total += 1
             width_passed += int(passed)
             if error is not None:
@@ -423,6 +429,18 @@ def compare(source, target):
                 for j in mapping[i]
             ]
             passed = bool(values) and all(v == value for v in values)
+            if (
+                not passed
+                and name in {"rule:stop_line", "signals", "crosswalk_objects"}
+                and actual is not None
+                and isinstance(value, list)
+            ):
+                # Localized physical markings/signals/crosswalks sit at specific
+                # longitudinal stations along a lane. When a lane is legitimately
+                # subdivided into contiguous pieces, verify the exact combined
+                # list across the chain (physical locations <=1 m are checked below).
+                combined = sorted(item for v in values if isinstance(v, list) for item in v)
+                passed = combined == value
             if name == "direction" and value not in {"no", "both", "bidirectional"} and actual:
                 a = feature.points[-1][0] - feature.points[0][0]
                 b = feature.points[-1][1] - feature.points[0][1]

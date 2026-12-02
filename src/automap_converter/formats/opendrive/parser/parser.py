@@ -126,6 +126,26 @@ def parse_opendrive(file_path: Path, odr_conf: open_drive_config = open_drive_co
     return opendrive
 
 
+def textual_road_id_map(root_node: etree._Element) -> dict[str, str]:
+    """Return {normalized_numeric_id: original_textual_id} for non-integer road IDs."""
+    elements = root_node.findall("road")
+    values = [element.get("id") for element in elements if element.get("id") is not None]
+    numeric = {int(value) for value in values if value.lstrip("-").isdigit()}
+    next_id = max(numeric | {0}) + 1
+    reverse_mapping: dict[str, str] = {}
+    seen: set[str] = set()
+    for value in values:
+        if value.lstrip("-").isdigit() or value in seen:
+            continue
+        while next_id in numeric:
+            next_id += 1
+        reverse_mapping[str(next_id)] = value
+        seen.add(value)
+        numeric.add(next_id)
+        next_id += 1
+    return reverse_mapping
+
+
 def _normalize_textual_map_ids(root_node: etree._ElementTree) -> None:
     """Keep the integer-based internal model compatible with textual OpenDRIVE IDs."""
     for element_name in ("road", "junction"):
@@ -555,6 +575,8 @@ def parse_opendrive_road_signal(new_road: Road, road_signal: etree.ElementTree):
     new_signal.signal_value = road_signal.get("value")
     new_signal.unit = road_signal.get("unit")
     new_signal.text = road_signal.get("text")
+    if road_signal.get("width") is not None:
+        new_signal.width = float(road_signal.get("width"))
     if road_signal.find("validity") is not None:
         new_signal.validity_from = road_signal.find("validity").get("fromLane")
         new_signal.validity_to = road_signal.find("validity").get("toLane")
@@ -693,6 +715,17 @@ def parse_opendrive_road(opendrive: OpenDrive, road: etree.ElementTree):
         pass
 
     calculate_lane_section_lengths(new_road)
+
+    from automap_converter.formats.opendrive.crossing_surfaces import crossing_lane_bindings
+
+    bindings = crossing_lane_bindings(road)
+    for keys in bindings.values():
+        for section_index, lane_id in keys:
+            for lane in new_road.lanes.lane_sections[section_index].all_lanes:
+                if lane.id == lane_id:
+                    lane.pedestrian_crossing = True
+    for obj in new_road.objects:
+        obj.represented_lane_surface = bool(bindings.get(str(obj.id)))
 
     opendrive.roads.append(new_road)
 
