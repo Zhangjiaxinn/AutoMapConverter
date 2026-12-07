@@ -40,6 +40,8 @@ def _parse_lanelet2(input_file: PathLike, lanelet_conf: Lanelet2Config):
     for relation in root.findall("relation"):
         lane = result.way_relations.get(relation.get("id"))
         if lane is not None:
+            center_member = relation.find("member[@role='centerline']")
+            lane.center_way = center_member.get('ref') if center_member is not None else None
             lane.tag_dict.update({t.get("k"): t.get("v") for t in relation.findall("tag") if t.get("k") in allowed})
     for element in root.findall("node"):
         node = result.nodes.get(element.get("id"))
@@ -95,6 +97,19 @@ def _enrich_lanelet2_topology(
     # from this input's actual shared ways and endpoints, never private tags.
     from automap_converter.formats.lanelet2.shared_geometry import native_relations
     native_relations(lanelet_map)
+    root = etree.parse(str(input_file)).getroot()
+    for relation in root.findall('relation'):
+        lane = lanelet_map.way_relations.get(relation.get('id'))
+        if lane is None:
+            continue
+        for member in relation.findall("member[@role='successor'][@type='relation']"):
+            successor = lanelet_map.way_relations.get(member.get('ref'))
+            if successor is None:
+                raise ValueError('Dangling native successor lane reference')
+            if successor.id_ not in lane.successors:
+                lane.successors.append(successor.id_)
+            if lane.id_ not in successor.predecessors:
+                successor.predecessors.append(lane.id_)
 
 
 def lanelet2_to_commonroad(
@@ -199,6 +214,8 @@ def opendrive_to_lanelet2(
     scenario = opendrive_to_commonroad(
         input_file, general_conf=general_conf, opendrive_conf=opendrive_conf
     )
+    source_root = etree.parse(str(input_file)).getroot()
+    scenario.preserve_native_lane_centers = bool(source_root.findall("road/lanes/laneSection/*/lane/userData[@code='road:group']"))
     return commonroad_to_lanelet2(
         scenario, output_file, lanelet_conf=lanelet_conf, general_conf=general_conf
     )

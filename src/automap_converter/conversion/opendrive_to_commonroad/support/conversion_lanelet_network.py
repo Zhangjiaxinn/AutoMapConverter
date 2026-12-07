@@ -990,6 +990,11 @@ class ConversionLaneletNetwork(LaneletNetwork):
 
         # Assign traffic signs to lanelets
         for traffic_sign in traffic_signs:
+            bound = {lane.lanelet_id for lane in self.lanelets
+                     if traffic_sign.traffic_sign_id in lane.traffic_signs}
+            if bound:
+                self.add_traffic_sign(traffic_sign, bound)
+                continue
             id_for_adding = None
             min_distance = float("inf")
             for lanelet in self.lanelets:
@@ -1020,6 +1025,16 @@ class ConversionLaneletNetwork(LaneletNetwork):
         # Assign stop lines to lanelets
 
         for stop_line in stop_lines:
+            bound = [lane for lane in self.lanelets if lane.stop_line is stop_line]
+            if bound:
+                for lane in bound:
+                    if stop_line.traffic_light_ref is None:
+                        stop_line.traffic_light_ref = set()
+                    stop_line.traffic_light_ref.update(lane.traffic_lights)
+                    if stop_line.traffic_sign_ref is None:
+                        stop_line.traffic_sign_ref = set()
+                    stop_line.traffic_sign_ref.update(lane.traffic_signs)
+                continue
             min_start = float("inf")
             min_end = float("inf")
             lane_to_add_stop_line = None

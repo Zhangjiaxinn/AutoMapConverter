@@ -178,6 +178,8 @@ class WayRelation:
         left_way.set("type", "way")
         left_way.set("ref", self.left_way)
         left_way.set("role", "left")
+        if getattr(self, 'center_way', None):
+            etree.SubElement(rel, 'member', type='way', ref=str(self.center_way), role='centerline')
         for regulatory_element in self.regulatory_elements:
             xml_node = etree.SubElement(rel, "member")
             xml_node.set("type", "relation")

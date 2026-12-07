@@ -66,6 +66,6 @@ def test_back_only_source_keeps_live_xml_instead_of_a_detached_front_lane():
     ],
 )
 def test_connector_merge_does_not_bridge_gaps_or_reverse_a_directed_lane(points, expected):
-    first = SimpleNamespace(ref_points=[(0.0, 0.0), (10.0, 0.0)])
-    second = SimpleNamespace(ref_points=points)
+    first = SimpleNamespace(ref_points=[(0.0, 0.0), (10.0, 0.0)], road_lanes=[], longitudinal_road_lanes=None)
+    second = SimpleNamespace(ref_points=points, road_lanes=[], longitudinal_road_lanes=None)
     assert converter().are_road_groups_direction_continuous(first, second) is expected

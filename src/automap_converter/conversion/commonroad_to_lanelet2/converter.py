@@ -232,6 +232,7 @@ class CR2LaneletConverter:
         :param scenario: Scenario that will be used for conversion
         """
         self._create_transformer(scenario)
+        self._preserve_native_lane_centers = getattr(scenario, "preserve_native_lane_centers", False)
         self.osm = OSMLanelet()
         self.lanelet_network = scenario.lanelet_network
         self.first_nodes = {}  # saves first left and right node | dict() but with a faster execution
@@ -280,6 +281,14 @@ class CR2LaneletConverter:
         from automap_converter.formats.lanelet2.shared_geometry import consolidate_shared_geometry
         result=self.osm.serialize_to_xml()
         consolidate_shared_geometry(result)
+        from automap_converter.conversion.commonroad_to_lanelet2.topology import separate_unlinked_ports
+        allowed = {
+            (str(self._cr_lanelet_to_osm_relation[l.lanelet_id]), str(self._cr_lanelet_to_osm_relation[s]))
+            for l in self.lanelet_network.lanelets
+            for s in l.successor
+            if l.lanelet_id in self._cr_lanelet_to_osm_relation and s in self._cr_lanelet_to_osm_relation
+        }
+        separate_unlinked_ports(result, lambda a, b: (a, b) in allowed)
         return result
 
     def _add_regulatory_element_for_traffic_lights(self):
@@ -316,14 +325,10 @@ class CR2LaneletConverter:
                                 traffic_light_reference_list.append(way)
 
             if len(ll.traffic_lights) > 0:
-                # map the end of the lanelet to the ref_line
-                # maybe map the stop line also? Lanelets from examples didn't have stopLines so double check if needed
-                x, y = self._get_shared_last_nodes_from_other_lanelets(ll)
-                if x is None or y is None:
-                    x, y = self.last_nodes.get(ll.lanelet_id, (None, None))
-                way_tl = Way(self.id_count, [x, y], tag_dict={"type": "virtual", "virtual": "yes"})
-                self.osm.add_way(way_tl)
-                way_list = [way_tl.id_]
+                # A light does not imply a physical stop marking at the lane end.
+                # Use the actual imported line when one exists.
+                line_id = self._stop_line_to_osm_way.get(ll.lanelet_id)
+                way_list = [line_id] if line_id is not None else []
                 regulatory_element_id = self.id_count
                 self.osm.add_regulatory_element(
                     RegulatoryElement(
@@ -478,6 +483,7 @@ class CR2LaneletConverter:
         # convert stop lines of yield lanelets to ways and add them to L2 map
         # create a dictionary to map the stop lines with newly created ways for easier mapping
         dict_stop_lines = self._create_stop_line_to_way_dictionary()
+        self._stop_line_to_osm_way = dict_stop_lines
 
         # go through signs
         for way in self.osm.ways:
@@ -564,10 +570,21 @@ class CR2LaneletConverter:
         :return: Above stated dictionary
         """
         dict_stop_lines = {}
-        for ll in self.lanelet_network.lanelets:
-            if ll.stop_line:
+        converted = {}
+        markings = [(ll.lanelet_id, ll.stop_line) for ll in self.lanelet_network.lanelets if ll.stop_line]
+        markings.extend((None, line) for line in getattr(self.lanelet_network, "opendrive_stop_lines", []))
+        for lanelet_id, stop_line in markings:
+            if stop_line:
                 # found a lanelet with a stop line
-                stop_line = ll.stop_line
+                # Base-network conversion may copy a lane's StopLine while
+                # retaining the original independent marking. They describe
+                # one physical line and must share one native way.
+                marking_key = tuple(sorted((tuple(np.round(stop_line.start[:2], 6)),
+                                            tuple(np.round(stop_line.end[:2], 6)))))
+                if marking_key in converted:
+                    if lanelet_id is not None:
+                        dict_stop_lines[lanelet_id] = converted[marking_key]
+                    continue
                 # stop line has 2 points (each point has x and y coordinates)
                 stop_line_start = stop_line.start
                 stop_line_end = stop_line.end
@@ -606,7 +623,9 @@ class CR2LaneletConverter:
                 )
                 self.osm.add_way(stop_line_way)
                 # map the way with the lanelet
-                dict_stop_lines[ll.lanelet_id] = stop_line_way.id_
+                if lanelet_id is not None:
+                    dict_stop_lines[lanelet_id] = stop_line_way.id_
+                converted[marking_key] = stop_line_way.id_
         return dict_stop_lines
 
     def _append_from_sign(
@@ -717,6 +736,7 @@ class CR2LaneletConverter:
             "type": "traffic_sign",
             "virtual": str(virtual),
         }
+        tag_dict.update(getattr(sign, "opendrive_signal_attributes", {}))
         if getattr(sign, "opendrive_signal_key", None):
             tag_dict["source:opendrive:signal"] = sign.opendrive_signal_key
         self.osm.add_way(
@@ -794,6 +814,15 @@ class CR2LaneletConverter:
         # set the overriding tags for bidirectional users
         _set_overriding_tags_for_bidirectional_users(lanelet, way_rel)
         self._append_opendrive_source_tags(lanelet, way_rel)
+        nonmotor = set(lanelet.lanelet_type or ()) & {LaneletType.SIDEWALK, LaneletType.BICYCLE_LANE, LaneletType.CROSSWALK}
+        short_native = np.linalg.norm(np.diff(lanelet.center_vertices, axis=0), axis=1).sum() < 2.5
+        if (self._preserve_native_lane_centers and getattr(lanelet, 'opendrive_lane_locations_detailed', None)
+                and (not nonmotor or short_native)):
+            center_nodes = self._create_nodes_from_vertices(lanelet.center_vertices)
+            center = Way(self.id_count, center_nodes, tag_dict={'type': 'virtual'})
+            self.osm.add_way(center)
+            way_rel.center_way = center.id_
+
         osm_sources = getattr(lanelet, "osm_source_way_ids", set())
         if osm_sources:
             way_rel.tag_dict["source:osm:ways"] = ",".join(sorted(osm_sources))
@@ -823,6 +852,9 @@ class CR2LaneletConverter:
     @staticmethod
     def _append_opendrive_source_tags(lanelet: Lanelet, way_rel: WayRelation) -> None:
         """Preserve OpenDRIVE road/lane provenance on generated Lanelet2 lanelets."""
+        object_key = getattr(lanelet, "opendrive_object_key", None)
+        if object_key:
+            way_rel.tag_dict["source:opendrive:object"] = object_key
         road_id = getattr(lanelet, "opendrive_road_id", None)
         lane_id = getattr(lanelet, "opendrive_lane_id", None)
         lane_section_id = getattr(lanelet, "opendrive_lane_section_id", None)
@@ -1118,13 +1150,15 @@ class CR2LaneletConverter:
         if lanelet.predecessor:
             for lanelet_id in lanelet.predecessor:
                 first_left_node, first_right_node = self.last_nodes.get(lanelet_id, (None, None))
-                if first_left_node:
+                other = self.lanelet_network.find_lanelet_by_id(lanelet_id)
+                if first_left_node and self._caps_coincide(lanelet, 0, other, -1):
                     return first_left_node, first_right_node
             for pred_id in lanelet.predecessor:
                 pred = self.lanelet_network.find_lanelet_by_id(pred_id)
                 for succ_id in pred.successor:
                     first_left_node, first_right_node = self.first_nodes.get(succ_id, (None, None))
-                    if first_left_node:
+                    other = self.lanelet_network.find_lanelet_by_id(succ_id)
+                    if first_left_node and self._caps_coincide(lanelet, 0, other, 0):
                         return first_left_node, first_right_node
         return None, None
 
@@ -1141,16 +1175,25 @@ class CR2LaneletConverter:
         if lanelet.successor:
             for lanelet_id in lanelet.successor:
                 last_left_node, last_right_node = self.first_nodes.get(lanelet_id, (None, None))
-                if last_left_node:
+                other = self.lanelet_network.find_lanelet_by_id(lanelet_id)
+                if last_left_node and self._caps_coincide(lanelet, -1, other, 0):
                     return last_left_node, last_right_node
             for succ_id in lanelet.successor:
                 succ = self.lanelet_network.find_lanelet_by_id(succ_id)
                 for pred_id in succ.predecessor:
                     last_left_node, last_right_node = self.last_nodes.get(pred_id, (None, None))
-                    if last_left_node:
+                    other = self.lanelet_network.find_lanelet_by_id(pred_id)
+                    if last_left_node and self._caps_coincide(lanelet, -1, other, -1):
                         return last_left_node, last_right_node
 
         return None, None
+
+    @staticmethod
+    def _caps_coincide(lanelet, end, other, other_end):
+        return other is not None and all(
+            np.linalg.norm(getattr(lanelet, side)[end] - getattr(other, side)[other_end]) < 0.02
+            for side in ("left_vertices", "right_vertices")
+        )
 
     def _convert_speed_sign(self, lanelet: Lanelet, way_rel: WayRelation):
         """
@@ -1206,6 +1249,7 @@ class CR2LaneletConverter:
                     "subtype": "speed_limit",
                     "type": "regulatory_element",
                 }
+                reg_tags.update(getattr(sign, "opendrive_signal_attributes", {}))
                 if bool(getattr(sign, "virtual", False)):
                     reg_tags["virtual"] = "yes"
                 self.osm.add_regulatory_element(

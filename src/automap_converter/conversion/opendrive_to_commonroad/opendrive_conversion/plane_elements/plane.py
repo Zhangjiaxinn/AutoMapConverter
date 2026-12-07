@@ -288,7 +288,10 @@ class ParametricLane:
         #
         if self.length < 0:
             return np.array(left_vertices), np.array(right_vertices)
-        num_steps = int(max(3, np.ceil(self.length / float(0.5))))
+        # Respect the caller's sampling bound for short native pieces. A fixed
+        # half-metre step reduces a curved connector to three vertices.
+        step = min(.5, max(float(min_delta_s), 1e-6)) if self.length < 2.5 else .5
+        num_steps = int(max(3, np.ceil(self.length / step) + 1))
         poses = np.linspace(0, self.length, num_steps)
         for s in poses:
             #

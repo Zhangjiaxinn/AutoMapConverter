@@ -573,6 +573,7 @@ def parse_opendrive_road_signal(new_road: Road, road_signal: etree.ElementTree):
     new_signal.orientation = road_signal.get("orientation")
     new_signal.dynamic = road_signal.get("dynamic")
     new_signal.signal_value = road_signal.get("value")
+    new_signal.raw_value = road_signal.get("value")
     new_signal.unit = road_signal.get("unit")
     new_signal.text = road_signal.get("text")
     if road_signal.get("width") is not None:
@@ -580,6 +581,12 @@ def parse_opendrive_road_signal(new_road: Road, road_signal: etree.ElementTree):
     if road_signal.find("validity") is not None:
         new_signal.validity_from = road_signal.find("validity").get("fromLane")
         new_signal.validity_to = road_signal.find("validity").get("toLane")
+    new_signal.validities = [
+        (int(v.get("fromLane")), int(v.get("toLane"))) for v in road_signal.findall("validity")
+    ]
+    inertial = road_signal.find("positionInertial")
+    if inertial is not None:
+        new_signal.position_inertial = (float(inertial.get("x")), float(inertial.get("y")))
     for user_data in road_signal.findall("userData"):
         code = user_data.get("code")
         value = user_data.get("value", "")
@@ -611,6 +618,9 @@ def parse_opendrive_road_signal_reference(new_road: Road, road_signal_reference:
         "t"
     )  # position away from the reference curve
     new_signal_reference.orientation = road_signal_reference.get("orientation")
+    new_signal_reference.validities = [
+        (int(v.get("fromLane")), int(v.get("toLane")))
+        for v in road_signal_reference.findall("validity")]
     if road_signal_reference.find("validity") is not None:
         new_signal_reference.validity_from = road_signal_reference.find("validity").get("fromLane")
         new_signal_reference.validity_to = road_signal_reference.find("validity").get("toLane")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import Counter, defaultdict
 from dataclasses import replace
 from itertools import pairwise
 
@@ -124,6 +125,50 @@ def _correspondence(source, target):
         i: sorted(set().union(*(index.get(k, set()) for k in (f.native_keys or [f.key]))))
         for i, f in enumerate(source.features)
     }
+
+
+def _target_structure(source, src, dst, mapping, source_graph, target_graph):
+    owners = defaultdict(set)
+    for i, indices in mapping.items():
+        for j in indices:
+            owners[dst[j].key].add(src[i].key)
+    source_keys = {k for f in src for k in (f.native_keys or [f.key])}
+    generated = {
+        f.key for f in dst if f.key not in owners and any(
+            ref.get("format") == source.format
+            and ref.get("document") == source.document
+            and ref.get("key") in source_keys
+            and ref.get("role") == "generated_connector"
+            for ref in f.ancestors
+        )
+    }
+    unexplained = sorted({f.key for f in dst} - owners.keys() - generated)
+    unexpected_links = []
+    for a, b, role in sorted(target_graph.edges(keys=True)):
+        if role not in {"successor", "predecessor"}:
+            continue
+        origins, destinations = owners.get(a, ()), owners.get(b, ())
+        # Audit only unambiguous native connections. A link within one source
+        # object is a normal subdivision; a shared owner can be a contraction.
+        if len(origins) == len(destinations) == 1 and origins != destinations:
+            u, v = next(iter(origins)), next(iter(destinations))
+            if not source_graph.has_edge(u, v, key=role):
+                unexpected_links.append({"from": a, "to": b, "role": role})
+    return {
+        "unexplained_features": unexplained,
+        "unexpected_links": unexpected_links,
+        "declared_generated_connectors": sorted(generated),
+    }
+
+
+def _direction_neutral_way(feature):
+    a = feature.attributes
+    return (
+        feature.direction in {"no", "both", "bidirectional"}
+        and not feature.measurements.get("orientation_sensitive_tags")
+        and "turn:lanes" not in a
+        and a.get("lanes_forward") == a.get("lanes_backward")
+    )
 
 
 def _relations(feature_set):
@@ -351,20 +396,31 @@ def compare(source, target):
         coordinate_error = str(exc)
         frame, src, dst = source.frame, source.features, target.features
     source_graph, target_graph = _relations(source), _relations(target)
+    structure = _target_structure(source, src, dst, mapping, source_graph, target_graph)
     lane_records, geometry_means, width_errors = [], [], []
+    width_outcomes = Counter()
     geometry_passed = width_passed = width_total = attribute_passed = 0
     geometry_ok = True
     for i, feature in enumerate(src):
         actual, reason = _ordered_target(feature, mapping[i], dst, target_graph)
         if coordinate_error:
             actual, reason = None, coordinate_error
-        errors = (
-            [
-                _sample(feature.points, f).distance(_sample(actual.points, f))
-                for f in POINT_FRACTIONS
-            ]
-            if actual is not None
-            else []
+        orientations = [actual.points] if actual is not None else []
+        if (
+            orientations
+            and source.format == target.format == "osm"
+            and _direction_neutral_way(feature)
+            and all(_direction_neutral_way(dst[j]) for j in mapping[i])
+        ):
+            orientations.append(list(reversed(actual.points)))
+        source_samples = [_sample(feature.points, f) for f in POINT_FRACTIONS] if orientations else []
+        errors = min(
+            (
+                [p.distance(_sample(points, f)) for p, f in zip(source_samples, POINT_FRACTIONS)]
+                for points in orientations
+            ),
+            key=sum,
+            default=[],
         )
         mean = sum(errors) / len(errors) if errors else None
         lane_geometry_ok = mean is not None and mean <= 1.0
@@ -410,6 +466,15 @@ def compare(source, target):
             width_passed += int(passed)
             if error is not None:
                 width_errors.append(error)
+            if passed:
+                outcome = "pass"
+            elif source_width is None:
+                outcome = "source_unmeasurable"
+            elif target_width is None or (target_widths and any(w is None or w <= 0 for w in target_widths)):
+                outcome = "target_unmeasurable"
+            else:
+                outcome = "over_limit"
+            width_outcomes[outcome] += 1
             widths.append(
                 {
                     "fraction": fraction,
@@ -418,6 +483,7 @@ def compare(source, target):
                     "target_width_properties_m": target_widths,
                     "relative_error": error,
                     "passed": passed,
+                    "outcome": outcome,
                     "section_basis": "same source station and source normal for both maps",
                 }
             )
@@ -525,7 +591,7 @@ def compare(source, target):
                 "method": method,
             }
         )
-        if role in {"left", "right"} and target.format == "lanelet2":
+        if role in {"left", "right"} and target.format in {"lanelet2", "osm_detail"}:
             interval = _lateral_interval_evidence(
                 src[src_indices[a]], starts, ends, role, target_graph, dst_by_key
             )
@@ -594,13 +660,22 @@ def compare(source, target):
     metrics[0]["unmeasured_lanes"] = sum(r["centerline_mean_error_m"] is None for r in lane_records)
     metrics[1]["max_section_relative_error"] = max(width_errors) if width_errors else None
     metrics[1]["unmeasured_sections"] = width_total - len(width_errors)
+    metrics[1]["section_outcomes"] = dict(width_outcomes)
     failed = [m for m in metrics if m["status"] == "FAIL"]
+    issues = [
+        {"category": m["name"], "status": "FAIL", "summary": m["method"]} for m in failed
+    ]
+    if structure["unexplained_features"] or structure["unexpected_links"]:
+        issues.append({
+            "category": "target_structure",
+            "status": "FAIL",
+            "summary": "Unexplained target features or unexpected direct longitudinal links.",
+        })
     return {
-        "result": "FAIL" if failed else "PASS",
+        "result": "FAIL" if issues else "PASS",
         "metrics": metrics,
-        "issues": [
-            {"category": m["name"], "status": "FAIL", "summary": m["method"]} for m in failed
-        ],
+        "issues": issues,
+        "failed_metrics": [issue["category"] for issue in issues],
         "sampling": {
             "centerline_fractions": POINT_FRACTIONS,
             "width_fractions": WIDTH_FRACTIONS,
@@ -620,6 +695,7 @@ def compare(source, target):
             "lanes": lane_records,
             "topology_relations": relation_records,
             "topology_by_role": role_counts,
+            "target_structure": structure,
             "supported_rules": sorted(SUPPORTED_RULES),
         },
         "functional_equivalence": {

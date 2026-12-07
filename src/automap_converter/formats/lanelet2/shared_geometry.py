@@ -3,10 +3,11 @@
 import math
 
 from pyproj import Transformer
-from shapely.geometry import LineString
+from shapely.geometry import LineString, Polygon
 from shapely.strtree import STRtree
 
 from automap_converter.core.traceability import tags
+from automap_converter.formats.lanelet2.geometry import orient_boundaries
 
 
 def sort_native_objects(root):
@@ -23,8 +24,6 @@ def sort_native_objects(root):
 
 def native_relations(lanelet_map):
     """Build physical relations from the current map's native objects."""
-    from automap_converter.formats.lanelet2.geometry import orient_boundaries
-
     if not lanelet_map.nodes:
         return
     projection = None
@@ -159,6 +158,34 @@ def consolidate_shared_geometry(root, tolerance=0.05):
             or lines[ici].hausdorff_distance(lines[icj]) > tolerance
         ):
             continue
+        # A nearby edge can lie across a tapering strip even when the two
+        # lane boundaries are forbidden from merging directly. Reject such
+        # replacements before they reverse a cap or create a crossing polygon.
+        safe = True
+        for lane in lanes:
+            refs = [lane.find(f"member[@role='{side}']").get("ref") for side in ("left", "right")]
+            canonical = [_canonical_way(k) for k in refs]
+            if cj not in canonical:
+                continue
+            old_lines = [lines[key_to_idx[k]] for k in canonical]
+            oriented = orient_boundaries(*old_lines)
+            fresh = []
+            for k, before, direction in zip(canonical, old_lines, oriented):
+                after = lines[ici] if k == cj else before
+                coords = list(after.coords)
+                if math.dist(coords[0], direction.coords[0]) > math.dist(coords[-1], direction.coords[0]):
+                    coords.reverse()
+                fresh.append(coords)
+            old_polygon = Polygon(list(oriented[0].coords) + list(oriented[1].coords)[::-1])
+            new_polygon = Polygon(fresh[0] + fresh[1][::-1])
+            if old_polygon.is_valid and old_polygon.area > 1e-10 and (
+                not new_polygon.is_valid or new_polygon.area <= 1e-10
+                or old_polygon.exterior.is_ccw != new_polygon.exterior.is_ccw
+            ):
+                safe = False
+                break
+        if not safe:
+            continue
         replace[cj] = ci
         merged_forbid = canonical_forbidden_ways.setdefault(ci, set())
         for partner in list(canonical_forbidden_ways.get(cj, ())):
@@ -212,15 +239,49 @@ def consolidate_shared_geometry(root, tolerance=0.05):
                             endpoint_partners.setdefault(u, set()).add(v)
                             endpoint_partners.setdefault(v, set()).add(u)
 
+    # Endpoint welding must preserve the orientation of every incident strip.
+    # At a taper, snapping each side independently to nearby third-party nodes
+    # can swap left/right while still respecting the direct partner exclusion.
+    strip_refs, endpoint_users = [], {}
+    for lane in lanes:
+        refs = [[n.get("ref") for n in ways[lane.find(f"member[@role='{side}']").get("ref")].findall("nd")]
+                for side in ("left", "right")]
+        oriented = orient_boundaries(*(LineString([xy[n] for n in row]) for row in refs))
+        for row, line in zip(refs, oriented):
+            if math.dist(xy[row[0]], line.coords[0]) > 1e-10:
+                row.reverse()
+        polygon = Polygon([xy[n] for n in refs[0] + refs[1][::-1]])
+        if not polygon.is_valid or polygon.area <= 1e-10:
+            continue
+        index = len(strip_refs)
+        strip_refs.append((refs, polygon.exterior.is_ccw))
+        for row in refs:
+            for nid in (row[0], row[-1]):
+                endpoint_users.setdefault(nid, set()).add(index)
+
     bins = {}
     node_replace = {}
+    endpoint_groups = {}
+
+    def preserves_incident_strips(source, target):
+        members = endpoint_groups.get(source, {source})
+        incident = set().union(*(endpoint_users.get(n, set()) for n in members))
+        for index in incident:
+            refs, ccw = strip_refs[index]
+            points = [xy[target if n in members else node_replace.get(n, n)]
+                      for n in refs[0] + refs[1][::-1]]
+            polygon = Polygon(points)
+            if not polygon.is_valid or polygon.area <= 1e-10 or polygon.exterior.is_ccw != ccw:
+                return False
+        return True
+
     for key in sorted(endpoint_ids):
         p = xy[key]
         cell = (math.floor(p[0] / tolerance), math.floor(p[1] / tolerance))
         forbidden = {
             node_replace.get(other, other) for other in endpoint_partners.get(key, ())
         }
-        candidates = [
+        nearby = [
             k
             for dx in (-1, 0, 1)
             for dy in (-1, 0, 1)
@@ -229,9 +290,26 @@ def consolidate_shared_geometry(root, tolerance=0.05):
             and abs(elevation[key] - elevation[k]) <= tolerance
             and math.dist(p, xy[k]) <= tolerance
         ]
+        candidates = [k for k in nearby if preserves_incident_strips(key, k)]
         if candidates:
-            node_replace[key] = min(candidates, key=lambda k: (math.dist(p, xy[k]), k))
+            target = min(candidates, key=lambda k: (math.dist(p, xy[k]), k))
+            node_replace[key] = target
+            endpoint_groups[target].add(key)
         else:
+            # The first endpoint seen is not necessarily the safe canonical
+            # endpoint. Moving this cap backwards may fold its last cell while
+            # moving the earlier group here preserves every incident strip.
+            reverse = [k for k in nearby if all(
+                math.dist(p, xy[n]) <= tolerance and abs(elevation[key] - elevation[n]) <= tolerance
+                for n in endpoint_groups[k]) and preserves_incident_strips(k, key)]
+            endpoint_groups[key] = {key}
+            if reverse:
+                previous = min(reverse, key=lambda k: (math.dist(p, xy[k]), k))
+                for member in endpoint_groups.pop(previous):
+                    node_replace[member] = key
+                    endpoint_groups[key].add(member)
+                old_cell = (math.floor(xy[previous][0] / tolerance), math.floor(xy[previous][1] / tolerance))
+                bins[old_cell].remove(previous)
             bins.setdefault(cell, []).append(key)
     for way in ways.values():
         for nd in way.findall("nd"):

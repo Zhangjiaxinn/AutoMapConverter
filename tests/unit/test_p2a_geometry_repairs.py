@@ -74,6 +74,9 @@ def test_p2a_extend_road_rejects_overlapping_siblings_and_staggered_caps():
     l2 = SimpleNamespace(id_="2", left_way="w1", right_way="w2")
     l3 = SimpleNamespace(id_="3", left_way="w3", right_way="w0")
     l4 = SimpleNamespace(id_="4", left_way="w4", right_way="w0")
+    conv.default_lane_type = "driving"
+    for lane in (l0, l1, l2, l3, l4):
+        lane.tag_dict = {"subtype": "road"}
     conv.lanelets = {x.id_: x for x in (l0, l1, l2, l3, l4)}
     bounds = {
         "0": ([(0.0, 3.0), (10.0, 3.0)], [(0.0, 0.0), (10.0, 0.0)]),

@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import re
+import tempfile
 import time
 import traceback
 from collections import Counter, deque
@@ -356,6 +357,8 @@ def extract_features(
         return _extract_lanelet2(path, prefer_geographic)
     if map_format == "osm":
         return _extract_osm(path, prefer_geographic)
+    if map_format == "osm_detail":
+        return _extract_osm_detail(path, prefer_geographic)
     raise ValueError(f"Unsupported roundtrip format: {map_format}")
 
 
@@ -459,16 +462,25 @@ def _extract_osm(path: Path, prefer_geographic: Optional[bool] = None) -> Featur
         points = [nodes[ref] for ref in refs if ref in nodes]
         highway = tags.get("highway", "")
         if highway and len(points) >= 2:
+            profile = road_profile(tags)
             features.append(
                 Feature(
                     key=str(way.get("id", "")),
                     points=points,
-                    width=road_profile(tags)["width_m"],
+                    width=profile["width_m"],
                     kind=highway,
                     direction=_direction_value(tags.get("oneway", "no")),
                     attributes=_osm_attributes(root, way),
                     rules=_osm_rules(root, way, nodes),
-                    measurements={k: road_profile(tags)[k] for k in ("width_basis", "estimated", "assumptions")},
+                    measurements={
+                        **{k: profile[k] for k in ("width_basis", "estimated", "assumptions")},
+                        "orientation_sensitive_tags": sorted(
+                            k for k, v in tags.items()
+                            if {"forward", "backward", "left", "right", "direction"}.intersection(k.split(":"))
+                            or k == "incline"
+                            or (k in {"sidewalk", "cycleway", "shoulder"} and v in {"left", "right"})
+                        ),
+                    },
                 )
             )
         semantics.update(_osm_semantic_categories(tags))
@@ -506,6 +518,79 @@ def _extract_osm(path: Path, prefer_geographic: Optional[bool] = None) -> Featur
         elif data.get("restriction", "").startswith("only_"):
             feature_set.topology_edges = {(a, b) for a, b in feature_set.topology_edges if a not in incoming or b in outgoing}
     return feature_set
+
+
+def _extract_osm_detail(path: Path, prefer_geographic: Optional[bool] = None) -> FeatureSet:
+    """Extract per-lane features and selector-filtered lineage from an OSM file carrying detail_v1."""
+    from automap_converter.formats.osm.lanelet_profile import (
+        DETAIL_SELECTOR_TAG,
+        _decode_and_validate_profile,
+        read_detail_layer,
+    )
+
+    osm_root = etree.parse(str(path)).getroot()
+    osm_frame = read_frame(osm_root, "osm", fallback_id=document_id(path))
+    parsed = _decode_and_validate_profile(osm_root, allow_events=True)
+    if parsed is None:
+        raise ValueError(f"OSM map has no valid detail_v1 layer: {path}")
+
+    raw_crs = str(osm_frame.get("encoding_crs") or osm_frame.get("crs") or "")
+    if (
+        not raw_crs
+        or raw_crs.upper() in {"EPSG:4326", "WGS84"}
+        or osm_frame.get("kind") == "geographic"
+    ):
+        crs = f"EPSG:{parsed['utm_epsg']}"
+    else:
+        crs = raw_crs
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_l2 = Path(tmpdir) / "detail_decoded.osm"
+        if not read_detail_layer(path, tmp_l2, crs):
+            raise ValueError(f"Failed to decode detail_v1 layer from OSM map: {path}")
+        fs = _extract_lanelet2(tmp_l2, prefer_geographic=False)
+        l2_root = etree.parse(str(tmp_l2)).getroot()
+
+    rel_id_to_detail_key: Dict[str, str] = {}
+    for rel in l2_root.findall("relation"):
+        rtags = _tags(rel)
+        if rtags.get("type") == "lanelet" and rtags.get(DETAIL_SELECTOR_TAG):
+            rel_id_to_detail_key[str(rel.get("id", ""))] = rtags[DETAIL_SELECTOR_TAG]
+
+    way_ancestors_by_id: Dict[str, List[dict]] = {}
+    for way in osm_root.findall("way"):
+        wid = str(way.get("id", ""))
+        way_ancestors_by_id[wid] = (extension(way, LINEAGE) or {}).get("ancestors", [])
+
+    fs.format = "osm_detail"
+    fs.document = document_id(path)
+    fs.coordinate_checks = coordinate_controls(osm_root, "osm", osm_frame)
+
+    for feature in fs.features:
+        if feature.key not in rel_id_to_detail_key:
+            raise ValueError(
+                f"Decoded detail_v1 lanelet {feature.key!r} is missing {DETAIL_SELECTOR_TAG}: {path}"
+            )
+        dk = rel_id_to_detail_key[feature.key]
+        road_id = dk.split(":", 1)[0]
+        feature.key = dk
+        feature.native_keys = [dk]
+        feature.relations = {
+            role: [rel_id_to_detail_key[n] for n in nbrs if n in rel_id_to_detail_key]
+            for role, nbrs in feature.relations.items()
+        }
+        feature.ancestors = [
+            {k: v for k, v in a.items() if k != "selector"}
+            for a in way_ancestors_by_id.get(road_id, [])
+            if isinstance(a, dict) and a.get("selector") == {"detail_key": dk}
+        ]
+
+    fs.topology_edges = {
+        (rel_id_to_detail_key[a], rel_id_to_detail_key[b])
+        for a, b in fs.topology_edges
+        if a in rel_id_to_detail_key and b in rel_id_to_detail_key
+    }
+    return fs
 
 
 def _extract_opendrive(path: Path) -> FeatureSet:
@@ -1356,13 +1441,13 @@ def write_summary(output_dir: Path, rows: Sequence[Dict[str, object]]) -> Tuple[
             (f"{by_name[name]['pass_rate']:.2%}" if by_name.get(name, {}).get("pass_rate") is not None
              else "N/A") for name in METRIC_NAMES
         ]
-        failed_metrics = ",".join(
-            str(metric.get("name"))
-            for metric in row.get("metrics", [])
-            if metric.get("status") == "FAIL"
-        )
+        failed_metrics = ",".join(str(item) for item in row.get("failed_metrics", []))
         if not failed_metrics:
-            failed_metrics = ",".join(str(item) for item in row.get("failed_metrics", []))
+            failed_metrics = ",".join(
+                str(metric.get("name"))
+                for metric in row.get("metrics", [])
+                if metric.get("status") == "FAIL"
+            )
         lines.append(
             f"{str(row.get('result', 'FAIL')):<7} "
             f"{str(row.get('case', '')):<38} "

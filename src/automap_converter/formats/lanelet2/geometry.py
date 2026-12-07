@@ -1,8 +1,37 @@
 """Shared boundary orientation in a metric travel frame."""
 
 from statistics import median
+import math
 
 from shapely.geometry import LineString
+
+
+def has_normal_sections(left, right, center=None, fractions=None):
+    """Whether subdivision leaves a strip whose normals meet both side edges.
+
+    Short skew pieces can have valid polygons but no longitudinal cross section.
+    Keep their parent strip instead of emitting such artificial caps.
+    """
+    if center is None:
+        count = max(len(left.coords), len(right.coords), 8)
+        center = LineString([
+            ((left.interpolate(i / (count - 1), normalized=True).x + right.interpolate(i / (count - 1), normalized=True).x) / 2,
+             (left.interpolate(i / (count - 1), normalized=True).y + right.interpolate(i / (count - 1), normalized=True).y) / 2)
+            for i in range(count)])
+    reach = max(100., left.length, right.length)
+    for f in (fractions if fractions is not None else (i / 20 for i in range(1, 20))):
+        a, b = (center.interpolate(f - 1e-5, normalized=True),
+                center.interpolate(f + 1e-5, normalized=True))
+        dx, dy = b.x - a.x, b.y - a.y
+        length = math.hypot(dx, dy)
+        if length <= 1e-12:
+            return False
+        p = center.interpolate(f, normalized=True)
+        cut = LineString([(p.x - reach * dy / length, p.y + reach * dx / length),
+                          (p.x + reach * dy / length, p.y - reach * dx / length)])
+        if cut.intersection(left).is_empty or cut.intersection(right).is_empty:
+            return False
+    return True
 
 
 def orient_boundaries(left, right):

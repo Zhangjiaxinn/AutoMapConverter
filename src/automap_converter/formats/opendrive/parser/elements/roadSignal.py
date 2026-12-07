@@ -38,6 +38,8 @@ class Signal:
         self.user_data = {}
         # Native signal span is needed when the signal represents a stop line.
         self.width = None
+        self.position_inertial = None
+        self.validities = []
 
         """
         ###not supported in CommonRoad Signs/Lights###
@@ -291,6 +293,7 @@ class SignalReference:
         self._validity_to = None
         self._signal_id = None
         self._turn_relation = None
+        self.validities = []
 
     @property
     def s(self) -> float:

@@ -149,23 +149,20 @@ class OpenDriveConverter:
                     # assign regulatory elements
                     for light in cr_traffic_lights:
                         if (
-                            light[1][0] <= lane.id
-                            and lane.id <= light[1][1]
-                            and width.start_offset <= light[2]
+                            (light[1] == (0, 0) or min(light[1]) <= lane.id <= max(light[1]))
+                            and lane_section.sPos + width.start_offset <= light[2] + 1e-6
                         ):
                             plane_group.traffic_lights.append(light[0])
                     for sign in cr_traffic_signs:
                         if (
-                            sign[1][0] <= lane.id
-                            and lane.id <= sign[1][1]
-                            and width.start_offset < sign[2]
+                            (sign[1] == (0, 0) or min(sign[1]) <= lane.id <= max(sign[1]))
+                            and lane_section.sPos + width.start_offset <= sign[2] + 1e-6
                         ):
                             plane_group.traffic_signs.append(sign[0])
                     for line in cr_stop_lines:
                         if (
-                            line[1][0] <= lane.id
-                            and lane.id <= line[1][1]
-                            and width.start_offset < line[2]
+                            (line[1] == (0, 0) or min(line[1]) <= lane.id <= max(line[1]))
+                            and lane_section.sPos + width.start_offset <= line[2] + 1e-6
                         ):
                             plane_group.stop_lines.append(line[0])
 

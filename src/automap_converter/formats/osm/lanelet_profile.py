@@ -72,12 +72,16 @@ NATIVE_TAGS = frozenset(
         "sign_type",
         "signal_type",
         "signal_subtype",
+        "signal_country",
+        "value",
+        "unit",
         "virtual",
         "traffic_sign",
         "dynamic",
         "direction",
         "highway",
         "crossing",
+        "road:crossing_host",
         "traffic_signals",
         "turn_direction",
         "lane_change",
@@ -357,6 +361,7 @@ def _normalize_payload(payload: dict) -> dict:
                 "center": item.get("center", item.get("C")),
                 "tags": dict(item.get("tags", item.get("t")) or {}),
                 "rules": list(item.get("rules", item.get("r")) or []),
+                "successors": list(item.get("successors", [])),
             }
         )
 
@@ -394,6 +399,36 @@ def _normalize_payload(payload: dict) -> dict:
         "lanes": lanes_out,
         "rules": rules_out,
     }
+
+
+def _corridor_widths(axis, polygons, width_hint):
+    """Measure the current carriageway on normals to its public road axis."""
+    from shapely.validation import make_valid
+
+    valid = [p if p.is_valid else make_valid(p) for p in polygons]
+    surface = unary_union([p.buffer(.2) for p in valid]).buffer(-.2)
+    if surface.is_empty:
+        surface = unary_union(valid)
+    reach = min(35., max(width_hint * 1.5, 10.))
+    widths = []
+    for f in (.1, .2, .3, .4, .5, .6, .7, .8, .9):
+        a = axis.interpolate(max(0., f - .01), normalized=True)
+        b = axis.interpolate(min(1., f + .01), normalized=True)
+        dx, dy = b.x - a.x, b.y - a.y
+        length = math.hypot(dx, dy)
+        if length <= 1e-12:
+            continue
+        p = axis.interpolate(f, normalized=True)
+        section = surface.intersection(LineString([
+            (p.x - reach * dy / length, p.y + reach * dx / length),
+            (p.x + reach * dy / length, p.y - reach * dx / length)]))
+        segments = ([section] if section.geom_type == "LineString" else
+                    [g for g in getattr(section, "geoms", []) if g.geom_type == "LineString"])
+        if segments:
+            local = min(segments, key=lambda g: g.distance(p))
+            if local.distance(p) <= reach * .5 and local.length > .1:
+                widths.append(local.length)
+    return sorted(widths)
 
 
 def _decode_and_validate_profile(root, *, allow_events: bool = False):
@@ -606,44 +641,11 @@ def _decode_and_validate_profile(root, *, allow_events: bool = False):
         is_road_group = any(ldef["tags"].get("road:group") for ldef in road_lanes)
         corridor_widths: list[float] = []
         if polygons and is_road_group:
-            from shapely.validation import make_valid
-
             body_polys = [
-                p
-                for ldef, p in zip(road_lanes, polygons)
+                p for ldef, p in zip(road_lanes, polygons)
                 if ldef["tags"].get("road:role") != "connector"
             ] or polygons
-            valid_polys = [p if p.is_valid else make_valid(p) for p in body_polys]
-            union_poly = unary_union([p.buffer(0.2) for p in valid_polys]).buffer(-0.2)
-            if union_poly.is_empty:
-                union_poly = unary_union(valid_polys)
-            half_cut = min(35.0, max(float(rtags.get("width", 10.0)) * 1.5, 10.0))
-            for f in (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9):
-                a = axis.interpolate(max(0.0, f - 0.01), normalized=True)
-                b = axis.interpolate(min(1.0, f + 0.01), normalized=True)
-                dx, dy = b.x - a.x, b.y - a.y
-                length = math.hypot(dx, dy)
-                if length <= 1e-12:
-                    continue
-                point = axis.interpolate(f, normalized=True)
-                cut = LineString(
-                    [
-                        (point.x - half_cut * dy / length, point.y + half_cut * dx / length),
-                        (point.x + half_cut * dy / length, point.y - half_cut * dx / length),
-                    ]
-                )
-                inter = union_poly.intersection(cut)
-                if inter.is_empty:
-                    continue
-                segs = (
-                    [inter]
-                    if inter.geom_type == "LineString"
-                    else [g for g in getattr(inter, "geoms", []) if g.geom_type == "LineString"]
-                )
-                if segs:
-                    local = min(segs, key=lambda g: g.distance(point))
-                    if local.distance(point) <= half_cut * 0.5 and local.length > 0.1:
-                        corridor_widths.append(local.length)
+            corridor_widths = _corridor_widths(axis, body_polys, float(rtags.get("width", 10.0)))
             if corridor_widths:
                 corridor_widths.sort()
                 width = corridor_widths[len(corridor_widths) // 2]
@@ -791,19 +793,16 @@ def append_detail_layer(source: Path, target: Path, encoding_crs: str) -> None:
 
     for lid in src_lane_ids:
         lane = src_index[("relation", lid)]
+        # Public maxspeed describes the applicable limit, but cannot replace a
+        # regulatory relation's sign position and lane membership.
         for member in list(lane.findall("member[@role='regulatory_element']")):
-            rule_el = src_index.get(("relation", member.get("ref")))
-            if rule_el is None:
+            rule = src_index.get(("relation", member.get("ref")))
+            if rule is None or rule.findall("member[@role='refers']") or rule.findall("member[@role='ref_line']"):
                 continue
-            rule_tags = _native_tags(rule_el)
-            speed = _speed_mps(rule_tags.get("sign_type"))
-            pub_speed = public_speeds.get(lid)
-            if (
-                rule_tags.get("subtype") == "speed_limit"
-                and speed is not None
-                and pub_speed is not None
-                and abs(speed - pub_speed) < 1e-4
-            ):
+            data = _native_tags(rule)
+            speed, public_speed = _speed_mps(data.get("sign_type")), public_speeds.get(lid)
+            if (data.get("subtype") == "speed_limit" and speed is not None
+                    and public_speed is not None and abs(speed - public_speed) < 1e-4):
                 lane.remove(member)
         center = lane.find("member[@role='centerline']")
         sides = [lane.find(f"member[@role='{side}']") for side in ("left", "right")]
@@ -878,6 +877,31 @@ def append_detail_layer(source: Path, target: Path, encoding_crs: str) -> None:
         lane_slot[lid] = None
 
     boundary_ways_needed: set[str] = set()
+    # Export the public width from the same present-day lane surface encoded
+    # below. Midpoints at independent boundary arc lengths are unreliable on
+    # curved or skew carriageways.
+    for road in public_roads:
+        rid = road.get("id")
+        selected = [src_index[("relation", lid)] for lid in src_lane_ids
+                    if lane_anchor[lid] == rid and lane_slot[lid]]
+        if not selected or not any(_native_tags(l).get("road:group") for l in selected):
+            continue
+        body = [l for l in selected if _native_tags(l).get("road:role") != "connector"] or selected
+        polygons = []
+        for lane in body:
+            left, right = orient_boundaries(*[
+                _src_way_line_utm(lane.find(f"member[@role='{side}']").get("ref"))
+                for side in ("left", "right")])
+            polygons.append(Polygon(list(left.coords) + list(right.coords)[::-1]))
+        measured = _corridor_widths(road_lines[rid], polygons, float(road_tags_map[rid].get("width", 10.)))
+        if measured:
+            value = f"{measured[len(measured) // 2]:.6f}"
+            width_tag = road.find("tag[@k='width']")
+            if width_tag is None:
+                _tag(road, "width", value)
+            else:
+                width_tag.set("v", value)
+            road_tags_map[rid]["width"] = value
     regs_needed: set[str] = set()
     reg_owner_road: dict[str, str] = {}
     for lid in src_lane_ids:
@@ -924,6 +948,16 @@ def append_detail_layer(source: Path, target: Path, encoding_crs: str) -> None:
             if wid not in boundary_ways_needed and wid not in aux_ways_needed:
                 aux_ways_needed.add(wid)
                 aux_way_owner[wid] = _nearest_road_for_geom(_src_way_line_utm(wid))
+
+    # Road controls are physical point objects even when no regulatory
+    # relation refers to them (as with an OSM crossing node).
+    for (etag, nid), el in sorted(src_index.items()):
+        if etag != "node":
+            continue
+        data = _native_tags(el)
+        if data.get("highway") in {"crossing", "traffic_signals", "stop", "give_way"} or data.get("road:restriction"):
+            aux_nodes_needed.add(nid)
+            aux_node_owner[nid] = _nearest_road_for_geom(Point(node_utm(src_index, nid)[0]))
 
     all_encoded_way_ids = sorted(boundary_ways_needed | aux_ways_needed)
     node_use_count: dict[str, int] = {}
@@ -1031,6 +1065,9 @@ def append_detail_layer(source: Path, target: Path, encoding_crs: str) -> None:
             "right": boundary_token[right_ref],
             "tags": _native_tags(lane),
         }
+        successors = [lane_token[m.get('ref')] for m in lane.findall("member[@role='successor']") if m.get('ref') in lane_token]
+        if successors:
+            lrec['successors'] = successors
         if lane_slot.get(lid):
             lrec["slot"] = lane_slot[lid]
         if center_el is not None and center_el.get("ref") in boundary_token:
@@ -1217,6 +1254,10 @@ def read_detail_layer(source: Path, target: Path, crs: str) -> bool:
             etree.SubElement(
                 l_el, "member", type="way", ref=way_ids[ldef["center"]], role="centerline"
             )
+        for successor in ldef.get('successors', []):
+            if successor not in lane_ids:
+                raise ValueError(f"Dangling successor lane reference: {successor}")
+            etree.SubElement(l_el, 'member', type='relation', role='successor', ref=lane_ids[successor])
         has_speed_reg = False
         for rk in ldef["rules"]:
             rid = reg_ids[rk]

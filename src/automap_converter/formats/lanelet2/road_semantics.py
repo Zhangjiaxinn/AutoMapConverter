@@ -1,6 +1,7 @@
 """Current road semantics carried in native extension containers, never shapes."""
 
 import math
+import json
 
 import numpy as np
 from lxml import etree
@@ -21,6 +22,8 @@ FIELDS = (
     "bridge",
     "tunnel",
     "turn_lanes",
+    "connections",
+    "crossing_hosts",
 )
 
 
@@ -88,7 +91,7 @@ def append_lane_semantics(element, lanelets):
             )
 
 
-def append_controls(root, nodes, point_xy):
+def append_controls(root, nodes, point_xy, host_roads=None):
     roads = []
     for road in root.findall("road"):
         geometries = road.findall("planView/geometry")
@@ -123,7 +126,13 @@ def append_controls(root, nodes, point_xy):
         if (hw_ctrl is None and not restr) or not roads:
             continue
         point = Point(point_xy(node))
-        road, line = min(roads, key=lambda row: row[1].distance(point))
+        source_group = ntags.get("road:from_group")
+        candidates = [row for row in roads if row[0].find(
+            f"lanes/laneSection/*/lane/userData[@code='road:group'][@value='{source_group}']") is not None] if source_group else []
+        explicit = (host_roads or {}).get(str(node.id_), set())
+        if explicit:
+            candidates = [row for row in roads if int(row[0].get('id')) in explicit]
+        road, line = min(candidates or roads, key=lambda row: row[1].distance(point))
         s = line.project(point)
         a, b = (
             line.interpolate(max(0, s - 0.01)),
@@ -158,6 +167,9 @@ def append_controls(root, nodes, point_xy):
             )
             next_id += 1
             etree.SubElement(obj, "userData", code="road:control", value=hw_ctrl)
+            groups = {u.get("value") for u in road.findall("lanes/laneSection/*/lane/userData[@code='road:group']")}
+            if len(groups) == 1:
+                etree.SubElement(obj, "userData", code="road:from_group", value=groups.pop())
             for extra_k in ("crossing", "crossing:signals", "crossing:markings", "traffic_signals", "direction"):
                 if extra_k in ntags:
                     etree.SubElement(obj, "userData", code="road:ctrl:" + extra_k, value=str(ntags[extra_k]))
@@ -187,7 +199,16 @@ def append_controls(root, nodes, point_xy):
 
 def restore_semantics(source_root, target_root, native, crs):
     by_lane = {}
+    by_object = {}
     for road in source_root.findall("road"):
+        for obj in road.findall("objects/object"):
+            by_object[f"{road.get('id')}|object|{obj.get('id')}"] = {
+                u.get("code"): u.get("value") for u in obj.findall("userData")
+                if u.get("code", "").startswith("road:")}
+            if obj.get("type") == "crosswalk":
+                groups = sorted({u.get("value") for u in road.findall("lanes/laneSection/*/lane/userData[@code='road:group']")})
+                if groups:
+                    by_object[f"{road.get('id')}|object|{obj.get('id')}"]["road:crossing_hosts"] = json.dumps(groups, separators=(",", ":"))
         for index, section in enumerate(road.findall("lanes/laneSection")):
             for lane in section.findall("*/lane"):
                 data = {
@@ -207,10 +228,14 @@ def restore_semantics(source_root, target_root, native, crs):
             if k
         ]
         payloads = [by_lane[k] for k in keys if k in by_lane]
+        payloads.extend(by_object[k] for k in data.get("source:opendrive:object", "").split(";")
+                        if k in by_object and by_object[k])
         if not payloads:
             continue
         for key in set.intersection(*(set(p) for p in payloads)):
             values = {p[key] for p in payloads}
+            if key == "road:crossing_hosts":
+                values = {json.dumps(sorted({group for value in values for group in json.loads(value)}), separators=(",", ":"))}
             if len(values) != 1:
                 continue
             tag = lane.find(f"tag[@k='{key}']")
@@ -264,9 +289,71 @@ def restore_semantics(source_root, target_root, native, crs):
                         node_tags.append((code, ud.get("value", "")))
             else:
                 node_tags.append(("highway", ctrl_val))
+                if obj.find("userData[@code='road:from_group']") is not None:
+                    node_tags.append(("road:from_group", obj.find("userData[@code='road:from_group']").get("value")))
                 for ud in obj.findall("userData"):
                     code = ud.get("code", "")
                     if code.startswith("road:ctrl:"):
                         node_tags.append((code[len("road:ctrl:"):], ud.get("value", "")))
             for key, value in node_tags:
                 etree.SubElement(node, "tag", k=key, v=str(value))
+
+
+def bind_crossing_hosts(source_root, target_root, native):
+    """Bind point controls and explicitly authored OSM crossing applicability."""
+    nodes = {n.get('id'): n for n in target_root.findall('node')}
+    ways = {w.get('id'): w for w in target_root.findall('way')}
+    lanes = [r for r in target_root.findall('relation') if tags(r).get('type') == 'lanelet']
+    models = {str(r.id): r for r in native.roads}
+    next_id = min([0]+[int(e.get('id')) for e in target_root if e.get('id')])-1
+    def allocate():
+        nonlocal next_id
+        result = str(next_id); next_id -= 1
+        return result
+    def xy(node):
+        t=tags(node); return float(t['local_x']),float(t['local_y'])
+    for road in source_root.findall('road'):
+        model=models.get(road.get('id'))
+        if model is None:
+            continue
+        for obj in road.findall("objects/object[@type='crosswalk']"):
+            # Native surface polygons use overlap across all split pieces.
+            # OSM-authored surfaces also declare host applicability: overlap
+            # alone can move their objects onto an adjacent connected road.
+            if (obj.find("userData[@code='road:control'][@value='crossing']") is None
+                    and obj.find("userData[@code='road:group']") is None):
+                continue
+            position,heading,_,_=model.plan_view.calc(float(obj.get('s')),compute_curvature=False)
+            point=Point(position+float(obj.get('t'))*np.array([-math.sin(heading),math.cos(heading)]))
+            object_key=f"{road.get('id')}|object|{obj.get('id')}"
+            refers=[('relation',lane.get('id')) for lane in lanes if object_key in tags(lane).get('source:opendrive:object','').split(';')]
+            if not refers and obj.find("userData[@code='road:control'][@value='crossing']") is not None:
+                choices=[n for n in nodes.values() if tags(n).get('highway')=='crossing']
+                if choices:
+                    node=min(choices,key=lambda n:point.distance(Point(xy(n))))
+                    if point.distance(Point(xy(node))) < .001:
+                        refers=[('node',node.get('id'))]
+            if not refers:
+                continue
+            candidates={}
+            for lane in lanes:
+                if ('relation',lane.get('id')) in refers:
+                    continue
+                for location in tags(lane).get('source:opendrive:lane_locations_detailed','').split(';'):
+                    if location.split(',')[0] != road.get('id'):
+                        continue
+                    boundary=ways[lane.find("member[@role='left']").get('ref')]
+                    distance=LineString([xy(nodes[n.get('ref')]) for n in boundary.findall('nd')]).distance(point)
+                    if location not in candidates or distance < candidates[location][0]:
+                        candidates[location]=(distance,lane)
+            if not candidates:
+                continue
+            reg=etree.SubElement(target_root,'relation',id=allocate(),version='1')
+            for kind,ref in refers:
+                etree.SubElement(reg,'member',type=kind,role='refers',ref=ref)
+            etree.SubElement(reg,'tag',k='type',v='regulatory_element')
+            etree.SubElement(reg,'tag',k='subtype',v='traffic_sign')
+            etree.SubElement(reg,'tag',k='sign_type',v='de350')
+            etree.SubElement(reg,'tag',k='road:crossing_host',v='yes')
+            for lane in {lane.get('id'):lane for _,lane in candidates.values()}.values():
+                etree.SubElement(lane,'member',type='relation',role='regulatory_element',ref=reg.get('id'))

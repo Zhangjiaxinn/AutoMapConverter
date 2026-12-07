@@ -71,7 +71,8 @@ def _signal_user_data_values(signal: Signal, code: str) -> List[str]:
 def _signal_semantics(signal: Signal) -> Set[str]:
     return {
         value.lower()
-        for value in _signal_user_data_values(signal, "opendrive:semantic")
+        for value in (_signal_user_data_values(signal, "opendrive:semantic")
+                      + _signal_user_data_values(signal, "lanelet2:semantic"))
         if value
     }
 
@@ -101,6 +102,8 @@ def _traffic_sign_additional_values(signal: Signal) -> List[str]:
         return []
     if signal.unit == "km/h":
         return [str(value / 3.6)]
+    if signal.unit == "mph":
+        return [str(value * .44704)]
     return [str(value)]
 
 
@@ -140,6 +143,8 @@ def assign_traffic_signals_to_road(
                 position[1] + signal.t * np.sin(tangent + np.pi / 2),
             ]
         )
+        if signal.position_inertial is not None:
+            position = np.array(signal.position_inertial)
         if signal.dynamic == "no":
             signal_country = utils.get_signal_country(signal.country)
             if str(signal.type) in {"1000003", "1000004"}:
@@ -157,7 +162,9 @@ def assign_traffic_signals_to_road(
                     road.lanes.lane_sections, signal, position, tangent
                 )
                 stop_line = StopLine(position_1, position_2, LineMarking.SOLID)
-                road.add_stop_line((stop_line, lanes, signal.s))
+                stop_line.opendrive_signal_id = str(signal.id)
+                for valid in signal.validities or [lanes]:
+                    road.add_stop_line((stop_line, valid, signal.s))
                 stop_lines.append(stop_line)
                 continue
 
@@ -189,10 +196,21 @@ def assign_traffic_signals_to_road(
                 traffic_sign_elements=list([traffic_sign_element]),
                 first_occurrence=None,
                 position=position,
-                virtual=False,
+                virtual=any(v.lower() in {"yes", "true", "1"} for v in
+                            _signal_user_data_values(signal, "lanelet2:tag:virtual")),
             )
-            road.add_traffic_sign((traffic_sign, lanes, signal.s))
+            traffic_sign.opendrive_signal_attributes = {
+                "signal_type": str(signal.type), "signal_subtype": str(signal.subtype),
+                "signal_country": str(signal.country),
+            }
+            if _signal_has_meaningful_value(signal):
+                traffic_sign.opendrive_signal_attributes.update(
+                    value=str(getattr(signal, "raw_value", signal.signal_value)), unit=str(signal.unit or "m/s")
+                )
+            for valid in signal.validities or [lanes]:
+                road.add_traffic_sign((traffic_sign, valid, signal.s))
             traffic_sign.opendrive_signal_key = f"{road.id}|signal|{signal.signal_id}"
+            traffic_sign.opendrive_signal_id = str(signal.id)
             traffic_signs.append(traffic_sign)
 
         elif signal.dynamic == "yes":
@@ -237,8 +255,10 @@ def assign_traffic_signals_to_road(
                 traffic_light_cycle=get_default_cycle(),
                 direction=tdir,
             )  # TODO remove for new CR-Format
-            road.add_traffic_light((traffic_light, lanes, signal.s))
+            for valid in signal.validities or [lanes]:
+                road.add_traffic_light((traffic_light, valid, signal.s))
             traffic_light.opendrive_signal_key = f"{road.id}|signal|{signal.signal_id}"
+            traffic_light.opendrive_signal_id = str(signal.id)
             traffic_light.opendrive_signal_type = str(signal.type) if signal.type is not None else ""
             traffic_light.opendrive_signal_subtype = str(signal.subtype) if signal.subtype is not None else "-1"
             traffic_lights.append(traffic_light)

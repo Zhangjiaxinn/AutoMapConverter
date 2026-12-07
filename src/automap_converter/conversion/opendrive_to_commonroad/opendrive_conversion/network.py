@@ -180,6 +180,7 @@ def convert_to_base_lanelet_network(lanelet_network: ConversionLaneletNetwork) -
                 la.traffic_signs,
                 la.traffic_lights,
             )
+        base_lanelet.opendrive_object_key = getattr(la, "opendrive_object_key", None)
         base_lanelet.opendrive_road_id = getattr(la, "opendrive_road_id", None)
         base_lanelet.opendrive_lane_id = getattr(la, "opendrive_lane_id", None)
         base_lanelet.opendrive_lane_section_id = getattr(
@@ -244,6 +245,9 @@ class Network:
                 continue
             inter_area = cand_poly.intersection(ex_poly).area
             if inter_area >= 0.5 * min(cand_poly.area, ex_poly.area):
+                keys = set(getattr(existing, "opendrive_object_key", "").split(";"))
+                keys.update(getattr(candidate, "opendrive_object_key", "").split(";"))
+                existing.opendrive_object_key = ";".join(sorted(keys - {""}))
                 return True
         return False
 
@@ -285,6 +289,31 @@ class Network:
         for road in opendrive.roads:
             get_traffic_signal_references(road, traffic_light_dirs, traffic_light_lanes)
 
+        # Resolve controls before converting lanes: a reference binds the same
+        # sign/light to another road, without moving or duplicating that control.
+        controls = {}
+        for road in opendrive.roads:
+            road.plan_view.precalculate()
+            lights, signs, lines = assign_traffic_signals_to_road(road, traffic_light_dirs, {})
+            self._traffic_lights.extend(lights)
+            self._traffic_signs.extend(signs)
+            self._stop_lines.extend(lines)
+            for kind, entries in (("light", road.cr_traffic_lights),
+                                  ("sign", road.cr_traffic_signs), ("line", road.cr_stop_lines)):
+                for obj, _, _ in entries:
+                    controls[obj.opendrive_signal_id] = (kind, obj)
+        for road in opendrive.roads:
+            for reference in road.signal_reference:
+                control = controls.get(str(reference.id))
+                if control is None:
+                    continue
+                kind, obj = control
+                lanes = ((0, 0) if reference.validity_from is None else
+                         (reference.validity_from, reference.validity_to))
+                for valid in reference.validities or [lanes]:
+                    {"light": road.add_traffic_light, "sign": road.add_traffic_sign,
+                     "line": road.add_stop_line}[kind]((obj, valid, reference.s))
+
         # Convert all parts of a road to parametric lanes (planes)
         for road in opendrive.roads:
             road.plan_view.precalculate()
@@ -294,14 +323,6 @@ class Network:
             reference_border = OpenDriveConverter.create_reference_border(
                 road.plan_view, road.lanes.lane_offsets
             )
-
-            # Extracting signals, signs and stop lines from each road
-            traffic_lights, traffic_signs, stop_lines = assign_traffic_signals_to_road(
-                road, traffic_light_dirs, traffic_light_lanes
-            )
-            self._traffic_lights.extend(traffic_lights)
-            self._traffic_signs.extend(traffic_signs)
-            self._stop_lines.extend(stop_lines)
 
             # Get crosswalks (deduplicating identical physical crosswalk polygons
             # that are represented on both a dedicated sidewalk road and a crossed
@@ -394,6 +415,13 @@ class Network:
                     ]
                 )
 
+                # Exported roadMark objects visualize their semantic stop-line
+                # signal. Import that marking once, using the signal's span
+                # and explicit lane validity rather than a second heuristic.
+                if any(np.linalg.norm((line.start + line.end) / 2 - position) < 1e-4
+                       for line, _, _ in road.cr_stop_lines):
+                    continue
+
                 angle = road_object.hdg + tangent
                 # check if stop line is orthogonal to reference line
                 if np.round(tangent) == 0:
@@ -447,9 +475,10 @@ class Network:
                 # Remove lanelets from intersections dictionary that do not fit the filtered type criterion
                 self._link_index.clean_intersections(parametric_lane.id_)
                 continue  # skip also for general lanelet generation
+            short = parametric_lane.length < 2.5
             lanelet = parametric_lane.to_lanelet(
-                self._config.error_tolerance,
-                self._config.min_delta_s,
+                min(self._config.error_tolerance, max(parametric_lane.length * 1e-5, 1e-8)) if short else self._config.error_tolerance,
+                min(self._config.min_delta_s, max(parametric_lane.length / 100, 1e-6)) if short else self._config.min_delta_s,
                 transformer,
                 parametric_lane.driving_direction,
             )
@@ -606,7 +635,11 @@ class Network:
         if added_extra_speed_sign:
             self.reference_traffic_signs_with_equal_speed(drivable_lanelets, lanelet_network)
         lanelet_network = update_line_markings(lanelet_network)
-        return convert_to_base_lanelet_network(lanelet_network)
+        result = convert_to_base_lanelet_network(lanelet_network)
+        # CommonRoad has one stop_line slot per lane. Keep additional physical
+        # markings as independent geometry for the Lanelet2 export as well.
+        result.opendrive_stop_lines = list(self._stop_lines)
+        return result
 
     def relate_crosswalks_to_intersection(self, lanelet_network: ConversionLaneletNetwork):
         """
@@ -772,6 +805,8 @@ class Network:
         :param lanelet: Lanelet to add virtual traffic signal to.
         :param network: The lanelet network to which the lanelet belongs to.
         """
+        if self.get_traffic_sign_with_equal_speed(lanelet, network, float(lanelet.speed)) is not None:
+            return
         traffic_sign_enum = utils.get_traffic_sign_enum_from_country(
             utils.get_signal_country(self._country_ID)
         )
@@ -787,8 +822,8 @@ class Network:
             position=lanelet.center_vertices[0],
             virtual=True,
         )
-        network.add_traffic_signs_to_network([traffic_sign])
         lanelet.add_traffic_sign_to_lanelet(traffic_sign.traffic_sign_id)
+        network.add_traffic_sign(traffic_sign, {lanelet.lanelet_id})
 
     def export_commonroad_scenario(
         self,
@@ -901,7 +936,7 @@ class LinkIndex:
                     )
 
                     # Not the last lane section? > Next lane section in same road
-                    if lane_section.idx < road.lanes.get_last_lane_section_idx():
+                    if lane_section.idx < road.lanes.get_last_lane_section_idx() and lane.link.successorId is not None:
                         successor_id = encode_road_section_lane_width_id(
                             road.id, lane_section.idx + 1, lane.link.successorId, -1
                         )
@@ -913,6 +948,9 @@ class LinkIndex:
                     # Last lane section! > Next road in first lane section
                     # Try to get next road
                     elif (
+                        lane_section.idx == road.lanes.get_last_lane_section_idx()
+                        and lane.link.successorId is not None
+                        and
                         road.link.successor is not None
                         and road.link.successor.elementType != "junction"
                     ):
@@ -939,7 +977,7 @@ class LinkIndex:
                             )
 
                     # Not first lane section? > Previous lane section in same road
-                    if lane_section.idx > 0:
+                    if lane_section.idx > 0 and lane.link.predecessorId is not None:
                         predecessor_id = encode_road_section_lane_width_id(
                             road.id, lane_section.idx - 1, lane.link.predecessorId, -1
                         )
@@ -951,6 +989,9 @@ class LinkIndex:
                     # First lane section! > Previous road
                     # Try to get previous road
                     elif (
+                        lane_section.idx == 0
+                        and lane.link.predecessorId is not None
+                        and
                         road.link.predecessor is not None
                         and road.link.predecessor.elementType != "junction"
                     ):

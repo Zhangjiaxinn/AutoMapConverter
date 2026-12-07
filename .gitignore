@@ -32,7 +32,16 @@ data/samples/opendrive/*
 !data/samples/opendrive/commonroad_straight_road.xodr
 data/samples/osm/*
 !data/samples/osm/ped_crossing.osm
-data/maps/
+data/maps/*
+!data/maps/lanelet2/
+data/maps/lanelet2/*
+!data/maps/lanelet2/urban-1_lanelets_utm.osm
+!data/maps/opendrive/
+data/maps/opendrive/*
+!data/maps/opendrive/examples__MONAEast.xodr
+!data/maps/osm/
+data/maps/osm/*
+!data/maps/osm/garching_intersection.osm
 data/results/
 
 # Local research and showcase material

@@ -28,6 +28,17 @@ def apply_lane_rules(source, target):
     # Current corridor membership is generated for this output, not an
     # ancestral road-ID or cached shape to be restored by the next converter.
     groups = {key: str(i) for i, key in enumerate(roads)}
+    # Materialize actual shared-node connectivity as current group semantics.
+    # Nearby but distinct footway endpoints must remain distinct after export.
+    node_users = {}
+    for way in src.findall("way"):
+        if roads[way.get("id")].get("highway"):
+            for nd in way.findall("nd"):
+                node_users.setdefault(nd.get("ref"), set()).add(groups[way.get("id")])
+    connections = {group: set() for group in groups.values()}
+    for users in node_users.values():
+        for group in users:
+            connections[group].update(users - {group})
     for lane in root.findall("relation"):
         data = tags(lane)
         source_ids = data.get("source:osm:ways", "").split(",")
@@ -38,6 +49,7 @@ def apply_lane_rules(source, target):
             if len(source_ids) == 1 and source_ids[0] in roads:
                 road = roads[source_ids[0]]
                 set_tag(lane, "road:group", groups[source_ids[0]])
+                set_tag(lane, "road:connections", json.dumps(sorted(connections[groups[source_ids[0]]]), separators=(",", ":")))
                 set_tag(lane, "road:class", road.get("highway", "unclassified"))
                 set_tag(lane, "road:oneway", model.get("oneway", road.get("oneway", "no")))
                 set_tag(lane, "road:forward", data.get("source:osm:forward", "yes"))

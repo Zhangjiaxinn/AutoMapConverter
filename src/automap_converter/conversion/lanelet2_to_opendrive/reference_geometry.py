@@ -71,7 +71,8 @@ class SmoothReference:
     """C1 Hermite interpolation, with control points inside a bounded corridor."""
 
     def __init__(
-        self, points, max_error=0.05, start_tangent=None, end_tangent=None, round_corners=False
+        self, points, max_error=0.05, start_tangent=None, end_tangent=None, round_corners=False,
+        port_support_count=0,
     ):
         if not math.isfinite(max_error) or max_error <= 0:
             raise ValueError("max_error must be finite and positive")
@@ -83,6 +84,7 @@ class SmoothReference:
         if len(points) < 2:
             raise ValueError("Reference line needs two distinct points")
         source_stations = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
+        source_points = points.copy()
         support_stations = source_stations
         rounding_error = max_error
         if round_corners and max_error > .2:
@@ -130,6 +132,16 @@ class SmoothReference:
             vertices, derivatives, stations = _rounded_supports(
                 points, directions, lengths, tangents, rounding_error, support_stations
             )
+        if port_support_count:
+            # Spread a constrained port turn across a few arc-length supports.
+            # Corridor and strip-cell checks decide whether this fit is usable.
+            stations = np.linspace(0.0, source_stations[-1], port_support_count)
+            vertices = np.column_stack([np.interp(stations, source_stations, source_points[:, i])
+                                        for i in (0, 1)])
+            directions = np.diff(vertices, axis=0)
+            directions /= np.linalg.norm(directions, axis=1)[:, None]
+            derivatives = np.vstack([tangents[0], directions[:-1] + directions[1:], tangents[-1]])
+            derivatives = np.array([_unit(value) for value in derivatives])
         self.points = np.asarray(vertices)
         self.old_stations = np.asarray(stations)
         self.old_length = float(source_stations[-1])
@@ -559,7 +571,7 @@ def _remap_anchors(road, curve, original_points):
         kind.set("s", f"{curve.old_to_new(float(kind.get('s'))):.12f}")
 
 
-def _endpoint_constraints(roads, vertices):
+def _endpoint_constraints(roads, vertices, root=None):
     parent = {}
     vectors = {}
     protected = set()
@@ -604,6 +616,25 @@ def _endpoint_constraints(roads, vertices):
                 vectors[a], vectors[b]
             ) > math.cos(math.radians(30)):
                 parent[find(a)] = find(b)
+    # Incoming-to-connector ports are carried by junction connections rather
+    # than road links. They need the same common tangent as ordinary splits.
+    if root is not None:
+        for junction in root.findall("junction"):
+            for connection in junction.findall("connection"):
+                incoming = connection.get("incomingRoad")
+                connecting = connection.get("connectingRoad")
+                if incoming not in vertices or connecting not in vertices:
+                    continue
+                for role, own_end in (("predecessor", 0), ("successor", 1)):
+                    link = roads[incoming].find(f"link/{role}")
+                    if link is None or link.get("elementType") != "junction" or link.get("elementId") != junction.get("id"):
+                        continue
+                    other_end = int(connection.get("contactPoint") == "end")
+                    a, b = (incoming, own_end), (connecting, other_end)
+                    if own_end == other_end:
+                        continue
+                    if np.linalg.norm(vertices[incoming][-1 if own_end else 0] - vertices[connecting][-1 if other_end else 0]) < 1e-5 and np.dot(vectors[a], vectors[b]) > math.cos(math.radians(30)):
+                        parent[find(a)] = find(b)
     groups = {}
     for key in parent:
         groups.setdefault(find(key), []).append(key)
@@ -709,7 +740,7 @@ def smooth_generated_roads(root, groups, boundaries, max_error=0.05):
         )
         roads[road.get("id")] = road
         vertices[road.get("id")] = np.asarray(points)
-    constraints = _endpoint_constraints(roads, vertices)
+    constraints = _endpoint_constraints(roads, vertices, root)
     cap_constraints = _compatible_cap_constraints(
         root, roads, _boundary_endpoint_constraints(vertices, groups, boundaries)
     )
@@ -727,6 +758,17 @@ def smooth_generated_roads(root, groups, boundaries, max_error=0.05):
         "cell_guard_improvements": 0,
     }
     for key, road in roads.items():
+        group = groups.get(int(key))
+        members = list(group.longitudinal_road_lanes or [group.road_lanes]) if group is not None else []
+        if members and all(getattr(lane, 'tag_dict', {}).get('road:role') == 'connector' for row in members for lane in row):
+            points = vertices[key]
+            if LineString(points).hausdorff_distance(LineString([points[0],points[-1]])) < 1e-6:
+                continue
+        osm_strip = any(getattr(lane, 'tag_dict', {}).get('road:group') or
+                        getattr(lane, 'tag_dict', {}).get('road:role')
+                        for row in members for lane in row)
+        road_error = (min(max_error, float(road.get("length")) * .0001)
+                      if osm_strip and float(road.get("length")) < 2.5 else max_error)
         points = vertices[key]
         directions = np.diff(points, axis=0)
         directions /= np.linalg.norm(directions, axis=1)[:, None]
@@ -740,7 +782,7 @@ def smooth_generated_roads(root, groups, boundaries, max_error=0.05):
         cap_change = max(np.linalg.norm(cap_start - start), np.linalg.norm(cap_end - end))
         if baseline_unchanged and cap_change < 1e-7:
             continue
-        curve = SmoothReference(points, max_error, start, end)
+        curve = SmoothReference(points, road_error, start, end)
         group = groups.get(int(key))
         parts = {}
         if group is not None:
@@ -760,7 +802,7 @@ def smooth_generated_roads(root, groups, boundaries, max_error=0.05):
         candidate = copy.deepcopy(road)
         fallback, folding, bad_cells = _rebuild_lanes(candidate, curve, parts)
         if folding > 0.01:
-            wider_curve = SmoothReference(points, 4 * max_error, start, end)
+            wider_curve = SmoothReference(points, 4 * road_error, start, end)
             wider_candidate = copy.deepcopy(road)
             wider_fallback, wider_folding, wider_cells = _rebuild_lanes(wider_candidate, wider_curve, parts)
             if wider_folding + 0.001 < folding:
@@ -768,7 +810,7 @@ def smooth_generated_roads(root, groups, boundaries, max_error=0.05):
                 report["adaptive_roads"] += 1
                 folding = wider_folding
                 bad_cells = wider_cells
-            rounded_curve = SmoothReference(points, 4 * max_error, start, end, round_corners=True)
+            rounded_curve = SmoothReference(points, 4 * road_error, start, end, round_corners=True)
             rounded_candidate = copy.deepcopy(road)
             rounded_fallback, rounded_folding, rounded_cells = _rebuild_lanes(
                 rounded_candidate, rounded_curve, parts
@@ -782,7 +824,7 @@ def smooth_generated_roads(root, groups, boundaries, max_error=0.05):
         # Broader bounded rounding is attempted only for a diagnosed invalid
         # strip. Never discard boundary vertices or clamp the actual lane width.
         if folding > 0.01 or bad_cells:
-            for error in (8 * max_error, 16 * max_error):
+            for error in (8 * road_error, 16 * road_error):
                 try:
                     trial_curve = SmoothReference(points, error, start, end, round_corners=True)
                 except ValueError:
@@ -796,7 +838,7 @@ def smooth_generated_roads(root, groups, boundaries, max_error=0.05):
                     report["max_reference_deviation_m"] = max(report["max_reference_deviation_m"], error)
         if cap_change > 1e-7:
             cap_fit = None
-            for error, rounded in ((max_error, False), (4 * max_error, True), (8 * max_error, True), (16 * max_error, True)):
+            for error, rounded in ((road_error, False), (4 * road_error, True), (8 * road_error, True), (16 * road_error, True)):
                 try:
                     trial_curve = SmoothReference(points, error, cap_start, cap_end, round_corners=rounded)
                 except ValueError:
@@ -808,6 +850,22 @@ def smooth_generated_roads(root, groups, boundaries, max_error=0.05):
                         cap_fit = ((trial_folding, trial_cells), trial_curve, trial, trial_fallback, error)
                 if cap_fit is not None and trial_folding < 1e-8 and trial_cells == 0:
                     break
+            if cap_fit is None:
+                guide = LineString(points)
+                for support_count in range(2, 9):
+                    try:
+                        trial_curve = SmoothReference(points, road_error, cap_start, cap_end,
+                                                      port_support_count=support_count)
+                    except ValueError:
+                        continue
+                    fitted = LineString([trial_curve.at(s)[0] for s in np.linspace(0, trial_curve.length, 129)])
+                    if fitted.hausdorff_distance(guide) > 16 * road_error:
+                        continue
+                    trial = copy.deepcopy(road)
+                    trial_fallback, trial_folding, trial_cells = _rebuild_lanes(trial, trial_curve, parts)
+                    if trial_cells == 0 and trial_folding < 1e-8:
+                        cap_fit = ((trial_folding, trial_cells), trial_curve, trial, trial_fallback, 16 * road_error)
+                        break
             if cap_fit is not None:
                 (folding, bad_cells), curve, candidate, fallback, error = cap_fit
                 report["source_cap_constraints"] += int((key, 0) in cap_constraints) + int((key, 1) in cap_constraints)

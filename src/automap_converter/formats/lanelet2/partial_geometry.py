@@ -10,7 +10,7 @@ from shapely.ops import substring
 from shapely.strtree import STRtree
 
 from automap_converter.core.traceability import horizontal_crs, tags
-from automap_converter.formats.lanelet2.geometry import orient_boundaries
+from automap_converter.formats.lanelet2.geometry import orient_boundaries, has_normal_sections
 from automap_converter.formats.lanelet2.shared_geometry import sort_native_objects
 
 
@@ -41,7 +41,10 @@ def share_partial_boundaries(root, crs, tolerance=0.05, max_repairs=32, native_p
             break
         nodes = {n.get("id"): n for n in root.findall("node")}
         ways = {w.get("id"): w for w in root.findall("way")}
-        lanes = [r for r in root.findall("relation") if tags(r).get("type") == "lanelet"]
+        # Junction transitions are longitudinal surfaces. Coincidence with a
+        # road edge at a port is not a lateral interval to splice into them.
+        lanes = [r for r in root.findall("relation") if tags(r).get("type") == "lanelet"
+                 and tags(r).get("road:role") != "connector"]
 
         def node_info(nid, nodes=nodes):
             hit = node_cache.get(nid)
@@ -387,6 +390,8 @@ def share_partial_boundaries(root, crs, tolerance=0.05, max_repairs=32, native_p
                     center_part = substring(
                         center, fractions[2][f0], fractions[2][f1], normalized=True
                     )
+                    if not has_normal_sections(*piece_boundaries, center_part):
+                        safe = False
                     center_stub = etree.Element("way")
                     etree.SubElement(center_stub, "tag", k="type", v="virtual")
                     wid, _ = make_way(center_stub, list(center_part.coords), (None, None))

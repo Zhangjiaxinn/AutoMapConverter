@@ -2,6 +2,7 @@ import logging
 from typing import List
 
 import numpy as np
+from shapely.geometry import LineString, Point
 from shapely.geometry.multipoint import MultiPoint
 
 from automap_converter.core.config.opendrive_config import OpenDriveConfig, open_drive_config
@@ -104,7 +105,22 @@ def get_crosswalks(
 
         # object has four elements -> assume they are corners -> left and right
         # boundary each represented by two vertices
-        if len(corners) == 5 or len(corners) == 4:
+        counts = getattr(crosswalk, "user_data", {}).get("lanelet2:boundary_counts", [])
+        if counts:
+            nleft, nright = map(int, counts[0].split(","))
+            if min(nleft, nright) < 2 or nleft + nright != len(corners):
+                raise ValueError("Invalid crosswalk boundary traversal")
+            left_vertices = corners[:nleft]
+            right_vertices = corners[nleft:][::-1]
+            # CommonRoad requires jointly sampled boundaries. Retain every
+            # native vertex station when the two outlines differ in sampling.
+            if nleft != nright:
+                lines = [LineString(left_vertices), LineString(right_vertices)]
+                fractions = sorted({line.project(Point(pt), normalized=True)
+                                    for line in lines for pt in line.coords})
+                left_vertices, right_vertices = [np.array([line.interpolate(f, normalized=True).coords[0]
+                                                          for f in fractions]) for line in lines]
+        elif len(corners) == 5 or len(corners) == 4:
             # select long side as lanelet boundaries assuming index 0 corresponds to lower left corner
             if np.linalg.norm(corners[0] - corners[1]) > np.linalg.norm(corners[0] - corners[3]):
                 left_vertices = np.array([corners[0], corners[1]])
@@ -178,5 +194,6 @@ def get_crosswalks(
             generate_unique_id(),
             lanelet_type="crosswalk",
         )
+        lanelet.opendrive_object_key = f"{road.id}|object|{crosswalk.id}"
         crosswalks.append(lanelet)
     return crosswalks

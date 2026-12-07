@@ -5,6 +5,8 @@ covering an entire sidewalk lane must not also create a duplicate lanelet.
 """
 
 from collections import defaultdict
+import math
+import json
 
 import numpy as np
 from lxml import etree
@@ -212,8 +214,7 @@ def append_crossing_surfaces(converter):
     for source_id, ll in converter.lanelets.items():
         if ll.tag_dict.get("subtype") not in crossing_types:
             continue
-        left_pts = converter.get_way_points(ll.left_way)
-        right_pts = converter.get_way_points(ll.right_way)
+        left_pts, right_pts = converter.get_oriented_lanelet_boundaries(ll)
         if len(left_pts) < 2 or len(right_pts) < 2:
             continue
         poly = Polygon(list(left_pts) + list(reversed(right_pts)))
@@ -221,7 +222,7 @@ def append_crossing_surfaces(converter):
             poly = poly.buffer(0)
         if poly.is_empty or poly.area <= 0.1:
             continue
-        cw_polys.append((str(source_id), poly))
+        cw_polys.append((str(source_id), poly, left_pts, right_pts))
 
     if cw_polys:
         driving_road_polys = []
@@ -259,14 +260,25 @@ def append_crossing_surfaces(converter):
                 road_union = road_union.union(lp)
             driving_road_polys.append((road_id, group, road_union))
 
-        for cw_id, cw_poly in cw_polys:
+        for cw_id, cw_poly, left_pts, right_pts in cw_polys:
+            if converter.root.find(f"road/objects/object/userData[@code='lanelet2:crosswalk_lanelet'][@value='{cw_id}']") is not None:
+                continue
             cw_centroid = cw_poly.centroid
-            cw_ring = list(cw_poly.exterior.coords)[:-1]
             # Group candidate intersecting roads by contiguous successor chain so
             # one physical crosswalk isn't duplicated onto two adjacent split pieces
             # of the same lane corridor, while distinct crossing roads each get it.
             candidates = []
+            hosts = set(json.loads(converter.lanelets[cw_id].tag_dict.get("road:crossing_hosts", "[]")))
+            explicit_hosts = set()
+            for reg_id, reg in converter.regulatory_elements.items():
+                if cw_id in {str(ref) for ref in getattr(reg, 'refers', [])}:
+                    explicit_hosts.update(converter.regulatory_to_roads.get(str(reg_id), set()))
             for road_id, group, road_union in driving_road_polys:
+                if explicit_hosts and road_id not in explicit_hosts:
+                    continue
+                group_ids = {lane.tag_dict.get("road:group") for lane in converter.iter_group_lanelets(group)}
+                if hosts and not hosts.intersection(group_ids):
+                    continue
                 if not road_union.intersects(cw_poly):
                     continue
                 inter = road_union.intersection(cw_poly)
@@ -303,6 +315,15 @@ def append_crossing_surfaces(converter):
                     continue
                 kept.append(cand)
 
+            if not kept:
+                # An isolated pedestrian strip still needs a native carrier.
+                allowed = {rid for rid, group in converter.road_groups.items()
+                           if not group.is_removed and group.road_xml is not None
+                           and (not hosts or any(lane.tag_dict.get("road:group") in hosts for lane in converter.iter_group_lanelets(group)))}
+                rid, s_val, t_val = converter._find_nearest_candidate_road_st((cw_centroid.x, cw_centroid.y), allowed)
+                if rid is not None:
+                    group = converter.road_groups[rid]
+                    kept.append((rid, group, 0, max(0, min(group.length, s_val)), t_val, None))
             for rid, group, _area, s_val, t_val, _ref_line in kept:
                 road = group.road_xml
                 while str(next_id) in used_ids:
@@ -333,16 +354,30 @@ def append_crossing_surfaces(converter):
                     closed="true",
                     outer="true",
                 )
-                for corner_id, (cx, cy) in enumerate(cw_ring):
-                    cs, ct = converter.project_point_to_polyline((float(cx), float(cy)), group.ref_points)
+                # Local coordinates retain the complete strip even when it
+                # extends beyond this host's station range or crosses a bend.
+                from automap_converter.formats.opendrive.parser.elements.road import Road
+                from automap_converter.formats.opendrive.parser.parser import parse_opendrive_road_geometry
+                native = Road()
+                for geometry in road.findall("planView/geometry"):
+                    parse_opendrive_road_geometry(native, geometry, {"x": "0", "y": "0", "hdg": "0"})
+                s_val = max(0, min(s_val, native.plan_view.length))
+                position, heading, _, _ = native.plan_view.calc(s_val, compute_curvature=False)
+                origin = position + t_val * np.array([-math.sin(heading), math.cos(heading)])
+                obj.set("s", f"{s_val:.12f}")
+                obj.set("t", f"{t_val:.12f}")
+                for corner_id, (cx, cy) in enumerate(list(left_pts) + list(reversed(right_pts))):
+                    dx, dy = cx - origin[0], cy - origin[1]
                     etree.SubElement(
-                        outline,
-                        "cornerRoad",
-                        id=str(corner_id),
-                        s=f"{float(cs):.6f}",
-                        t=f"{float(ct):.6f}",
-                        dz="0",
-                        height="0",
+                        outline, "cornerLocal", id=str(corner_id),
+                        u=f"{dx * math.cos(heading) + dy * math.sin(heading):.12f}",
+                        v=f"{-dx * math.sin(heading) + dy * math.cos(heading):.12f}",
+                        z="0", height="0",
                     )
+                etree.SubElement(obj, "userData", code="lanelet2:crosswalk_lanelet", value=cw_id)
+                etree.SubElement(obj, "userData", code="lanelet2:boundary_counts",
+                                 value=f"{len(left_pts)},{len(right_pts)}")
+                from automap_converter.formats.lanelet2.road_semantics import append_lane_semantics
+                append_lane_semantics(obj, [converter.lanelets[cw_id]])
                 count += 1
     return count

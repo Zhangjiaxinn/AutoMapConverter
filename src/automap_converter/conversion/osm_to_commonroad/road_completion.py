@@ -324,4 +324,6 @@ def complete_nonmotor_roads(source, target, crs):
             if tags(nodes[n]).get("highway") in {"crossing", "traffic_signals", "stop", "give_way"}
         ]
         raw.set("v", json.dumps(model, sort_keys=True))
+    from .short_strips import repair_short_strips
+    repair_short_strips(dst, crs)
     tree.write(str(target), encoding="UTF-8", xml_declaration=True, pretty_print=True)

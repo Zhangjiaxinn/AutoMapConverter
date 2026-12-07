@@ -271,6 +271,8 @@ def _parents(element, source_format: str, target_format: str) -> list[str]:
         return [data["automap:input_key"]]
     if source_format == "lanelet2" and target_format == "opendrive" and element.tag != "lane":
         ud = {u.get("code"): u.get("value", "") for u in element.findall("userData")}
+        if ud.get("lanelet2:crosswalk_lanelet"):
+            return [ud["lanelet2:crosswalk_lanelet"]]
         kind = ud.get("lanelet2:source_kind")
         source_id = ud.get("lanelet2:source_id")
         result = []
@@ -304,6 +306,8 @@ def _parents(element, source_format: str, target_format: str) -> list[str]:
                 result.append(prefix + data[key])
         return result
     if source_format == "opendrive" and target_format == "lanelet2":
+        if data.get("source:opendrive:object"):
+            return data["source:opendrive:object"].split(";")
         if data.get("source:opendrive:signal"):
             return data["source:opendrive:signal"].split(";")
         detailed = data.get("source:opendrive:lane_locations_detailed", "")
@@ -475,9 +479,15 @@ def annotate_conversion(source: Path, target: Path, source_format: str, target_f
             if source_format == "osm" and data.get("source:osm:lane_index")
             else None
         )
-        for parent in parent_keys:
-            if parent not in src_elements:
-                continue
+        detail_emitted = False
+        detail_key = (
+            selection.get("detail_key")
+            if source_format == "osm" and isinstance(selection, dict)
+            else None
+        )
+        valid_parents = [p for p in parent_keys if p in src_elements]
+        detail_road_id = detail_key.split(":", 1)[0] if detail_key else None
+        for parent in valid_parents:
             mapped.add(parent)
             selector = selectors.get(parent)
             ref = {"format": source_format, "document": digest, "key": parent}
@@ -489,6 +499,16 @@ def annotate_conversion(source: Path, target: Path, source_format: str, target_f
             if selector:
                 ref["selector"] = selector
             refs.append(ref)
+            if detail_key and not detail_emitted and (
+                parent == detail_road_id or detail_road_id not in valid_parents
+            ):
+                detail_ref = {"format": "osm_detail", "document": digest, "key": detail_key}
+                if generated_connector:
+                    detail_ref["role"] = "generated_connector"
+                if selector:
+                    detail_ref["selector"] = selector
+                refs.append(detail_ref)
+                detail_emitted = True
             try:
                 previous = extension(src_elements[parent], LINEAGE) or {}
             except (ValueError, TypeError, KeyError):

@@ -871,6 +871,18 @@ def export_current_corridors(converter):
     road_is_motor = [
         road["tags"].get("highway") not in _NONMOTOR_HIGHWAYS for road in roads
     ]
+    declared_connections = {}
+    for lane in lanes.values():
+        if "road:connections" in lane.tag_dict:
+            declared_connections[lane.tag_dict.get("road:group")] = set(json.loads(lane.tag_dict["road:connections"]))
+
+    def connected(i, j):
+        a, b = roads[i]["group"], roads[j]["group"]
+        if a == b:
+            return True
+        if a in declared_connections and b in declared_connections:
+            return b in declared_connections[a] or a in declared_connections[b]
+        return True
 
     def _same_level(i: int, j: int) -> bool:
         return all(
@@ -939,6 +951,8 @@ def export_current_corridors(converter):
         return x
 
     def _union(a, b):
+        if not connected(a[0], b[0]):
+            return
         ra, rb = _find(a), _find(b)
         if ra != rb:
             parent[rb] = ra
@@ -951,6 +965,8 @@ def export_current_corridors(converter):
 
     t_snaps = []  # (road_idx, end_idx, target_road_idx, anchor_pt)
     for ia, ib, anchor in junction_edges:
+        if not connected(ia, ib):
+            continue
         ea, da = _nearest_end(ia, anchor)
         eb, db = _nearest_end(ib, anchor)
         max_r = 12.0 if road_is_motor[ia] else 2.2
@@ -1097,7 +1113,7 @@ def export_current_corridors(converter):
                     out_dir = dv / dn
             best_t = None
             for j in range(len(roads)):
-                if i == j or not _same_level(i, j):
+                if i == j or not _same_level(i, j) or not connected(i, j):
                     continue
                 d_to_j = roads[j]["line"].distance(pi)
                 if d_to_j <= 0.65:
@@ -1121,6 +1137,8 @@ def export_current_corridors(converter):
     # Apply T-junction snaps onto interior lines.
     seen_t = set()
     for ia, ea, ib, _anchor in t_snaps:
+        if not connected(ia, ib):
+            continue
         if (ia, ea) in parent or (ia, ea) in seen_t:
             continue
         coords_a = list(roads[ia]["line"].coords)
@@ -1146,7 +1164,7 @@ def export_current_corridors(converter):
     intersections = []
     for i, road in enumerate(roads):
         for j, other in enumerate(roads[:i]):
-            if not _same_level(i, j):
+            if not _same_level(i, j) or not connected(i, j):
                 continue
             hit = road["line"].intersection(other["line"])
             hits = (
@@ -1211,7 +1229,8 @@ def export_current_corridors(converter):
     node_xy_by_id = {}
     group_to_way_id = {}
     group_to_refs = {}
-    for road, extra in zip(roads, extras):
+    node_buckets, node_owners = {}, {}
+    for road_index, (road, extra) in enumerate(zip(roads, extras)):
         line = road["line"]
         coords = list(line.coords)
         s_vals = [0.0]
@@ -1240,6 +1259,18 @@ def export_current_corridors(converter):
                     road["tags"].get("bridge", "no"),
                     road["tags"].get("tunnel", "no"),
                 )
+            # Coincident XY does not imply a junction. Preserve distinct ports
+            # for groups whose current native graph declares no connection.
+            bucket = node_buckets.setdefault(signature, [])
+            compatible = next((key for key in bucket
+                               if all(connected(road_index, owner) for owner in node_owners[key])), None)
+            if compatible is None:
+                signature = signature + (len(bucket),)
+                bucket.append(signature)
+                node_owners[signature] = set()
+            else:
+                signature = compatible
+            node_owners[signature].add(road_index)
             if signature not in nodes:
                 lon, lat = (
                     inverse.transform(point.x, point.y, errcheck=True) if inverse else (None, None)

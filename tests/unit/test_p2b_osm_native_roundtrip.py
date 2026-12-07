@@ -81,7 +81,7 @@ def test_simplify_piecewise_linear_collapses_collinear_samples():
     assert abs(s_out[1] - 50.0) <= 0.25 and abs(v_out[1] - 3.5) <= 0.002
 
 
-def test_native_osm_roundtrip_passes_under_default_and_public_profiles(tmp_path):
+def test_native_osm_roundtrip_under_default_and_public_profiles(tmp_path):
     spec = rt.SPECS["osm-lanelet2-osm"]
     repo_root = Path(__file__).resolve().parents[2]
     candidates = [
@@ -91,12 +91,18 @@ def test_native_osm_roundtrip_passes_under_default_and_public_profiles(tmp_path)
     ]
     sources = [path for path in candidates if path.is_file()]
     assert sources, "Expected at least the tracked sample OSM map data/samples/osm/ped_crossing.osm"
+
+    def check_outcome(src, row):
+        assert row["result"] == "PASS", f"{src.name}: {row.get('issues')}"
+        assert row["evidence"]["target_structure"]["unexpected_links"] == []
+        assert row["evidence"]["target_structure"]["unexplained_features"] == []
+
     for src in sources:
-        # Explicit public profile must pass and emit zero custom detail tags.
+        # Explicit public profile emits zero custom detail tags.
         pub_dir = tmp_path / "public"
         with use_runtime_settings(replace(current_runtime_settings(), osm_profile="public")):
             row = rt.run_roundtrip(spec, src, pub_dir)
-        assert row["result"] == "PASS", f"{src.name} (public) failed: {row.get('issues')}"
+        check_outcome(src, row)
         out_pub = pub_dir / "osm-lanelet2-osm" / src.stem / "03_roundtrip_osm.osm"
         root_pub = ET.parse(out_pub).getroot()
         pub_detail_tags = [
@@ -107,11 +113,11 @@ def test_native_osm_roundtrip_passes_under_default_and_public_profiles(tmp_path)
         ]
         assert pub_detail_tags == [], f"Public OSM profile must not emit detail tags: {pub_detail_tags}"
 
-        # Default lanelet2-v1 profile must also pass and attach clean detail tags (<= 255 B).
+        # Default lanelet2-v1 profile attaches detail tags (<= 255 B).
         det_dir = tmp_path / "detail"
         with use_runtime_settings(replace(current_runtime_settings(), osm_profile="lanelet2-v1")):
             row_det = rt.run_roundtrip(spec, src, det_dir)
-        assert row_det["result"] == "PASS", f"{src.name} (lanelet2-v1) failed: {row_det.get('issues')}"
+        check_outcome(src, row_det)
         out_det = det_dir / "osm-lanelet2-osm" / src.stem / "03_roundtrip_osm.osm"
         root_det = ET.parse(out_det).getroot()
         det_tags = [
