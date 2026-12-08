@@ -24,24 +24,55 @@ intermediate_commonroad/
 *_source_odrplot.csv
 *.patch
 
-# Keep the public sample suite intentionally small. Additional development and
-# evaluation maps stay local under data/maps/ or these ignored sample folders.
+# Keep the public sample suite curated to the 43 verified benchmark maps
+# indexed in data/samples/manifest.json. Additional local maps stay ignored.
 data/samples/lanelet2/*
+!data/samples/lanelet2/BP__campus_full_loop.osm
+!data/samples/lanelet2/ZalaZone_Handling.osm
+!data/samples/lanelet2/ZalaZone_Motorway_local.osm
 !data/samples/lanelet2/basic_intersection_area.osm
+!data/samples/lanelet2/bp_campus.osm
+!data/samples/lanelet2/crosswalk_with_regulatory_element.osm
+!data/samples/lanelet2/crosswalk_without_regulatory_elements.osm
+!data/samples/lanelet2/merging_lanelets_utm.osm
+!data/samples/lanelet2/merging_lanelets_utm_from_cr.osm
+!data/samples/lanelet2/traffic_priority_lanelets_utm.osm
+!data/samples/lanelet2/traffic_speed_limit_utm.osm
+!data/samples/lanelet2/urban-1_lanelets_utm.osm
+!data/samples/lanelet2/urban-1_lanelets_utm_from_cr.osm
 data/samples/opendrive/*
+!data/samples/opendrive/carla__TemplateOpenDrive.xodr
+!data/samples/opendrive/circular_road.xodr
+!data/samples/opendrive/commonroad__CulDeSac.xodr
+!data/samples/opendrive/commonroad__conflicting_references.xodr
+!data/samples/opendrive/commonroad__four_way_crossing.xodr
+!data/samples/opendrive/commonroad__roundabout.xodr
+!data/samples/opendrive/commonroad__straight_road_default.xodr
 !data/samples/opendrive/commonroad_straight_road.xodr
+!data/samples/opendrive/connected_junctions_simple.xodr
+!data/samples/opendrive/consecutive_roads.xodr
+!data/samples/opendrive/curve_road_mixed.xodr
+!data/samples/opendrive/examples__MONAEast.xodr
+!data/samples/opendrive/fabriksgatan_mixed_id_types.xodr
+!data/samples/opendrive/fade_roadmarks.xodr
+!data/samples/opendrive/four_lanes_with_offset.xodr
+!data/samples/opendrive/highway_example_with_merge_and_split.xodr
+!data/samples/opendrive/highway_exit.xodr
+!data/samples/opendrive/highway_merge.xodr
+!data/samples/opendrive/highway_split.xodr
+!data/samples/opendrive/mixed_roads.xodr
+!data/samples/opendrive/multi_lanesections.xodr
+!data/samples/opendrive/root__fabriksgatan_traffic_lights.xodr
+!data/samples/opendrive/root__parking_demo.xodr
 data/samples/osm/*
+!data/samples/osm/garching_intersection.osm
+!data/samples/osm/map_without_crossing_nodes.osm
+!data/samples/osm/ped_2_crossings.osm
+!data/samples/osm/ped_and_clycle_crossing.osm
 !data/samples/osm/ped_crossing.osm
-data/maps/*
-!data/maps/lanelet2/
-data/maps/lanelet2/*
-!data/maps/lanelet2/urban-1_lanelets_utm.osm
-!data/maps/opendrive/
-data/maps/opendrive/*
-!data/maps/opendrive/examples__MONAEast.xodr
-!data/maps/osm/
-data/maps/osm/*
-!data/maps/osm/garching_intersection.osm
+!data/samples/osm/ped_intersection_on_both.osm
+!data/samples/osm/ped_z_crossing.osm
+data/maps/
 data/results/
 
 # Local research and showcase material

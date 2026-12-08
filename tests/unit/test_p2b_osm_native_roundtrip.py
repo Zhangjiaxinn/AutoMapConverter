@@ -86,8 +86,8 @@ def test_native_osm_roundtrip_under_default_and_public_profiles(tmp_path):
     repo_root = Path(__file__).resolve().parents[2]
     candidates = [
         repo_root / "data/samples/osm/ped_crossing.osm",
-        repo_root / "data/maps/osm/ped_z_crossing.osm",
-        repo_root / "data/maps/osm/garching_intersection.osm",
+        repo_root / "data/samples/osm/ped_z_crossing.osm",
+        repo_root / "data/samples/osm/garching_intersection.osm",
     ]
     sources = [path for path in candidates if path.is_file()]
     assert sources, "Expected at least the tracked sample OSM map data/samples/osm/ped_crossing.osm"

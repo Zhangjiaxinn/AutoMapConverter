@@ -333,7 +333,7 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
 
-    manifest = json.loads((PROJECT_ROOT / "data" / "maps" / "manifest.json").read_text())
+    manifest = json.loads((PROJECT_ROOT / "data" / "samples" / "manifest.json").read_text())
     maps_by_fmt: Dict[str, List[Path]] = {"lanelet2": [], "opendrive": [], "osm": []}
     for row in manifest:
         maps_by_fmt[row["category"]].append(PROJECT_ROOT / row["file"])

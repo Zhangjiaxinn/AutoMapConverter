@@ -1,0 +1,303 @@
+[
+  {
+    "category": "lanelet2",
+    "file": "data/samples/lanelet2/BP__campus_full_loop.osm",
+    "bytes": 377970,
+    "source": "jkk-research/lanelet2_maps real map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "lanelet2",
+    "file": "data/samples/lanelet2/ZalaZone_Handling.osm",
+    "bytes": 1937025,
+    "source": "jkk-research/lanelet2_maps real map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "lanelet2",
+    "file": "data/samples/lanelet2/ZalaZone_Motorway_local.osm",
+    "bytes": 5492552,
+    "source": "jkk-research/lanelet2_maps real map",
+    "note": "ZalaZONE motorway with multi-lane roundabout turnaround loop and entry/exit ramps."
+  },
+  {
+    "category": "lanelet2",
+    "file": "data/samples/lanelet2/basic_intersection_area.osm",
+    "bytes": 97534,
+    "source": "Autoware / Lanelet2 public sample",
+    "note": "Standard four-way intersection with area elements."
+  },
+  {
+    "category": "lanelet2",
+    "file": "data/samples/lanelet2/bp_campus.osm",
+    "bytes": 312317,
+    "source": "jkk-research/lanelet2_maps real map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "lanelet2",
+    "file": "data/samples/lanelet2/crosswalk_with_regulatory_element.osm",
+    "bytes": 5307,
+    "source": "Lanelet2 regulatory crosswalk sample",
+    "note": "Lanelet2 crosswalk with explicit regulatory element."
+  },
+  {
+    "category": "lanelet2",
+    "file": "data/samples/lanelet2/crosswalk_without_regulatory_elements.osm",
+    "bytes": 4717,
+    "source": "Autoware Lanelet2 validator or mixed sample",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "lanelet2",
+    "file": "data/samples/lanelet2/merging_lanelets_utm.osm",
+    "bytes": 34252,
+    "source": "CommonRoad Lanelet2 conversion test",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "lanelet2",
+    "file": "data/samples/lanelet2/merging_lanelets_utm_from_cr.osm",
+    "bytes": 36344,
+    "source": "CommonRoad Lanelet2 conversion test",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "lanelet2",
+    "file": "data/samples/lanelet2/traffic_priority_lanelets_utm.osm",
+    "bytes": 18610,
+    "source": "CommonRoad Lanelet2 conversion test",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "lanelet2",
+    "file": "data/samples/lanelet2/traffic_speed_limit_utm.osm",
+    "bytes": 18864,
+    "source": "CommonRoad Lanelet2 conversion test",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "lanelet2",
+    "file": "data/samples/lanelet2/urban-1_lanelets_utm.osm",
+    "bytes": 32480,
+    "source": "CommonRoad Lanelet2 conversion test",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "lanelet2",
+    "file": "data/samples/lanelet2/urban-1_lanelets_utm_from_cr.osm",
+    "bytes": 34814,
+    "source": "CommonRoad Lanelet2 conversion test",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/carla__TemplateOpenDrive.xodr",
+    "bytes": 47689,
+    "source": "CARLA public OpenDRIVE sample",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/circular_road.xodr",
+    "bytes": 7531,
+    "source": "esmini OpenDRIVE unit/sample map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/commonroad__CulDeSac.xodr",
+    "bytes": 7365,
+    "source": "CommonRoad scenario designer test map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/commonroad__conflicting_references.xodr",
+    "bytes": 328976,
+    "source": "CommonRoad scenario designer test map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/commonroad__four_way_crossing.xodr",
+    "bytes": 295762,
+    "source": "CommonRoad scenario designer test map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/commonroad__roundabout.xodr",
+    "bytes": 467106,
+    "source": "CommonRoad scenario designer test map",
+    "note": "True multi-lane roundabout covering roundabout road structure."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/commonroad__straight_road_default.xodr",
+    "bytes": 8919,
+    "source": "CommonRoad scenario designer test map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/commonroad_straight_road.xodr",
+    "bytes": 10264,
+    "source": "CommonRoad scenario designer test map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/connected_junctions_simple.xodr",
+    "bytes": 8695,
+    "source": "esmini OpenDRIVE unit/sample map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/consecutive_roads.xodr",
+    "bytes": 6988,
+    "source": "esmini OpenDRIVE unit/sample map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/curve_road_mixed.xodr",
+    "bytes": 5314,
+    "source": "esmini OpenDRIVE unit/sample map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/examples__MONAEast.xodr",
+    "bytes": 152981,
+    "source": "project-local moved reference map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/fabriksgatan_mixed_id_types.xodr",
+    "bytes": 65588,
+    "source": "esmini OpenDRIVE unit/sample map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/fade_roadmarks.xodr",
+    "bytes": 4891,
+    "source": "esmini OpenDRIVE unit/sample map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/four_lanes_with_offset.xodr",
+    "bytes": 2227,
+    "source": "esmini OpenDRIVE unit/sample map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/highway_example_with_merge_and_split.xodr",
+    "bytes": 34355,
+    "source": "esmini / OpenDRIVE highway sample",
+    "note": "Standard highway merge and split ramps covering multi-ramp transitions."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/highway_exit.xodr",
+    "bytes": 16229,
+    "source": "esmini / OpenDRIVE highway sample",
+    "note": "Standard highway exit ramp covering off-ramp divergence."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/highway_merge.xodr",
+    "bytes": 10118,
+    "source": "esmini OpenDRIVE unit/sample map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/highway_split.xodr",
+    "bytes": 7469,
+    "source": "esmini OpenDRIVE unit/sample map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/mixed_roads.xodr",
+    "bytes": 9048,
+    "source": "esmini OpenDRIVE unit/sample map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/multi_lanesections.xodr",
+    "bytes": 9339,
+    "source": "esmini OpenDRIVE unit/sample map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/root__fabriksgatan_traffic_lights.xodr",
+    "bytes": 66474,
+    "source": "project-local moved reference map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "opendrive",
+    "file": "data/samples/opendrive/root__parking_demo.xodr",
+    "bytes": 45730,
+    "source": "project-local moved reference map",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "osm",
+    "file": "data/samples/osm/garching_intersection.osm",
+    "bytes": 186853,
+    "source": "CommonRoad OSM conversion test",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "osm",
+    "file": "data/samples/osm/map_without_crossing_nodes.osm",
+    "bytes": 434346,
+    "source": "CommonRoad OSM conversion test",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "osm",
+    "file": "data/samples/osm/ped_2_crossings.osm",
+    "bytes": 1956,
+    "source": "CommonRoad OSM conversion test",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "osm",
+    "file": "data/samples/osm/ped_and_clycle_crossing.osm",
+    "bytes": 2908,
+    "source": "CommonRoad OSM conversion test",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "osm",
+    "file": "data/samples/osm/ped_crossing.osm",
+    "bytes": 1444,
+    "source": "CommonRoad OSM conversion test",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "osm",
+    "file": "data/samples/osm/ped_intersection_on_both.osm",
+    "bytes": 2507,
+    "source": "CommonRoad OSM conversion test",
+    "note": "Public or project-local sample for conversion validation."
+  },
+  {
+    "category": "osm",
+    "file": "data/samples/osm/ped_z_crossing.osm",
+    "bytes": 2116,
+    "source": "CommonRoad OSM conversion test",
+    "note": "Public or project-local sample for conversion validation."
+  }
+]
