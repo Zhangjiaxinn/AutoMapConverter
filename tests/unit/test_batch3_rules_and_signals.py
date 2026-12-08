@@ -1,5 +1,7 @@
 """Rule positions, native control identity, and lane validity survive conversion."""
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 from lxml import etree
@@ -108,6 +110,33 @@ def test_signal_references_preserve_remote_virtual_location_without_duplicate_ru
     native = etree.parse(str(ap))
     assert len(native.findall("road/signals/signal")) == 1
     assert native.findall("road/signals/signalReference")
+
+
+@pytest.mark.parametrize(
+    "stem",
+    ["crosswalk_without_regulatory_elements", "traffic_priority_lanelets_utm", "traffic_speed_limit_utm"],
+)
+def test_lanelet2_export_preserves_opendrive_control_element_order(tmp_path, stem):
+    from automap_converter.validation.diagnostics._workflow_runtime import (
+        convert_lanelet2_to_opendrive,
+    )
+
+    source = Path(__file__).resolve().parents[2] / "data" / "samples" / "lanelet2" / f"{stem}.osm"
+    target = tmp_path / f"{stem}.xodr"
+    convert_lanelet2_to_opendrive(source, target, tmp_path)
+    root = etree.parse(str(target))
+    signal_ids = set(root.xpath("road/signals/signal/@id"))
+    reference_ids = set(root.xpath("road/signals/signalReference/@id"))
+    assert reference_ids and reference_ids <= signal_ids
+    assert root.xpath("road/signals[signal and signalReference]")
+    for road in root.findall("road"):
+        objects, signals = road.find("objects"), road.find("signals")
+        if signals is None:
+            continue
+        if objects is not None:
+            assert road.index(objects) < road.index(signals), road.get("id")
+        tags = [child.tag for child in signals if child.tag in {"signal", "signalReference"}]
+        assert tags == sorted(tags), road.get("id")
 
 
 def test_virtual_speed_creation_does_not_attach_to_a_nearer_unrelated_lane():

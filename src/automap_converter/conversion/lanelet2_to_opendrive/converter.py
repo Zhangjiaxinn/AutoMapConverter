@@ -5770,8 +5770,24 @@ class Lanelet2OpendriveConverter:
         if self.root is None:
             return
 
+        road_child_order = {
+            "link": 0,
+            "type": 1,
+            "planView": 2,
+            "elevationProfile": 3,
+            "lateralProfile": 4,
+            "lanes": 5,
+            "objects": 6,
+            "signals": 7,
+            "surface": 8,
+            "railroad": 9,
+            "include": 10,
+            "userData": 10,
+            "dataQuality": 10,
+        }
         # A terminal width event has no interval inside this lane section.
         for road in self.root.findall("road"):
+            self._sort_xml_children(road, road_child_order)
             sections = road.findall("lanes/laneSection")
             for index, section in enumerate(sections):
                 end = (
@@ -5850,6 +5866,16 @@ class Lanelet2OpendriveConverter:
         }
         for object_el in self.root.findall("./road/objects/object"):
             self._sort_xml_children(object_el, object_child_order)
+
+        signals_child_order = {
+            "signal": 0,
+            "signalReference": 1,
+            "include": 2,
+            "userData": 2,
+            "dataQuality": 2,
+        }
+        for signals in self.root.findall("./road/signals"):
+            self._sort_xml_children(signals, signals_child_order)
 
         signal_child_order = {
             "validity": 0,
