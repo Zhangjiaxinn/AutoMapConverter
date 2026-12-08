@@ -24,14 +24,18 @@ AutoMapConverter `1.0` supports seven map-conversion workflows across
 Lanelet2, OpenDRIVE, OpenStreetMap (OSM) and one-way Lanelet2-to-Raster
 GeoTIFF output through unified Python/CLI interfaces and structured
 diagnostics. Default OSM exports use the `lanelet2-v1` profile (with `public`
-mode selectable via YAML configuration) for lossless lane-level round-trip
-exchange without adding non-highway boundary ways.
+mode selectable via YAML configuration), enriching standard OSM roads with
+structured lane-level geometry, topology and traffic-rule tags for high-fidelity
+round-trip exchange.
 
 ### Repository Timeline
 
-- [x] **2026-12-01:** Finalized AutoMapConverter `1.0` conversion core with
+- [x] **2026-12-08:** Consolidated 43 verified benchmark maps and
+  `data/samples/manifest.json` under `data/samples/`, achieving 100% strict
+  3-round vector consistency and one-way raster acceptance coverage.
+- [x] **2026-12-07:** Finalized AutoMapConverter `1.0` conversion core with
   full OpenDRIVE/Lanelet2/OSM geometry, topology, crosswalk and traffic-signal
-  repairs, default `lanelet2-v1` OSM profile, and full 3-round acceptance
+  repairs, default `lanelet2-v1` OSM profile, and unified 3-round acceptance
   verification.
 - [x] **2026-11-23:** Designated the public repository release as version `1.0`.
 - [x] **2026-11-10:** Published the conversion-code baseline (`f02092c`).
@@ -58,7 +62,7 @@ exchange without adding non-highway boundary ways.
 | Lanelet2 -> OpenDRIVE | [`conversion/lanelet2_to_opendrive`](src/automap_converter/conversion/lanelet2_to_opendrive) | Direct conversion from Lanelet2 to OpenDRIVE. |
 | OpenDRIVE -> Lanelet2 | [`conversion/opendrive_to_commonroad`](src/automap_converter/conversion/opendrive_to_commonroad)<br>[`conversion/commonroad_to_lanelet2`](src/automap_converter/conversion/commonroad_to_lanelet2) | Conversion from OpenDRIVE to CommonRoad, then from CommonRoad to Lanelet2. |
 | OSM -> Lanelet2 | [`conversion/osm_to_commonroad`](src/automap_converter/conversion/osm_to_commonroad)<br>[`conversion/commonroad_to_lanelet2`](src/automap_converter/conversion/commonroad_to_lanelet2) | Conversion from OSM to CommonRoad, then from CommonRoad to Lanelet2. |
-| Lanelet2 -> OSM | [`conversion/lanelet2_to_osm`](src/automap_converter/conversion/lanelet2_to_osm) | Conversion from Lanelet2 to generic OSM roads with documented lane-level information loss. |
+| Lanelet2 -> OSM | [`conversion/lanelet2_to_osm`](src/automap_converter/conversion/lanelet2_to_osm) | Conversion from Lanelet2 to standard OSM roads, defaulting to the `lanelet2-v1` lane-level enrichment profile (with `public` mode configurable via YAML). |
 | OSM -> OpenDRIVE | Composed workflow | OSM -> CommonRoad -> Lanelet2 -> OpenDRIVE. |
 | OpenDRIVE -> OSM | Composed workflow | OpenDRIVE -> CommonRoad -> Lanelet2 -> OSM. |
 | Lanelet2 -> Raster | [`conversion/lanelet2_to_raster`](src/automap_converter/conversion/lanelet2_to_raster) | One-way semantic and occupancy rasterization with vector-to-raster metadata. |
@@ -187,8 +191,11 @@ src/automap_converter/
   gui/                     # reserved GUI shell, calls API only
 ```
 
-`data/samples/` contains compact runnable inputs. `data/results/` is the
-standard destination for converted maps and their diagnostic reports.
+`data/samples/` contains the 43 verified benchmark input maps and
+`data/samples/manifest.json` used by runnable examples, CI regression, and
+full 3-round acceptance verification (`python scripts/run_acceptance_verification.py`).
+`data/results/` is the standard destination for converted maps and their
+diagnostic reports.
 
 Public YAML profiles in `configs/` control Lanelet2 topology enrichment, OSM
 sublayer extraction, the OpenDRIVE output version, raster production, viewer

@@ -7,12 +7,15 @@
   placement and coordinate-frame accuracy fixes across OpenDRIVE, Lanelet2 and
   OpenStreetMap (OSM) bidirectional pipelines.
 - Set `conversion.osm_profile` default to `lanelet2-v1` (preserving `public`
-  mode as a configurable option) with `<= 255 B` tag compliance and zero
-  non-highway boundary ways.
+  mode as a configurable option), encoding structured lane-level geometry,
+  topology and traffic-rule tags on standard OSM roads with `<= 255 B` tag
+  compliance.
 - Fixed one-way `Lanelet2 -> Raster` boundary orientation and projected CRS
   preservation.
-- Expanded unit regression coverage and verified 3-round cross-conversion
-  consistency across all supported vector format pairs.
+- Consolidated 43 verified benchmark maps and `data/samples/manifest.json`
+  under `data/samples/`, expanded unit regression coverage (305 unit tests),
+  and verified 100% strict 3-round cross-conversion consistency across all
+  supported vector format pairs and one-way raster checks.
 
 ## 0.1.0 - Previous Version
 
