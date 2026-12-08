@@ -13,9 +13,10 @@
 - Fixed one-way `Lanelet2 -> Raster` boundary orientation and projected CRS
   preservation.
 - Consolidated 43 verified benchmark maps and `data/samples/manifest.json`
-  under `data/samples/`, expanded unit regression coverage (305 unit tests),
-  and verified 100% strict 3-round cross-conversion consistency across all
-  supported vector format pairs and one-way raster checks.
+  under `data/samples/`, expanded OpenDRIVE source-compatibility preparation
+  and single-direction diagnostics (307 unit tests), and verified 100% strict
+  3-round cross-conversion consistency across all supported vector format pairs
+  and one-way raster checks.
 
 ## 0.1.0 - Previous Version
 

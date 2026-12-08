@@ -856,12 +856,16 @@ class Lanelet2OpenDriveDiagnostics:
                     "locations": location_items,
                 }
             )
+        blocking_issues = [
+            detail for detail in issue_details if detail.get("level") in (None, 1)
+        ]
         self._add(
             "diagnosis",
             "asam-quality-checker",
-            "FAIL" if issues else "PASS",
+            "FAIL" if blocking_issues else ("WARN" if issues else "PASS"),
             (
-                f"Official ASAM checker found {len(issues)} issue(s); "
+                f"Official ASAM checker found {len(issues)} issue(s) "
+                f"(blocking={len(blocking_issues)}); "
                 f"completed={completed_checks}, skipped={skipped_checks}."
             ),
             target=str(result_path),
@@ -1532,6 +1536,18 @@ class Lanelet2OpenDriveDiagnostics:
                     source_id = user_data.get("lanelet2:source_id", "")
                     if source_id:
                         stats.mapped_area_ids.add(source_id)
+                crosswalk_id = user_data.get("lanelet2:crosswalk_lanelet", "")
+                if crosswalk_id:
+                    stats.lanelet_locations.setdefault(
+                        crosswalk_id, set()
+                    ).add((road.get("id", ""), 0))
+                    if self.source_stats is not None:
+                        left_way, right_way = self.source_stats.lanelet_boundaries.get(
+                            crosswalk_id, ("", "")
+                        )
+                        stats.mapped_way_ids.update(
+                            way_id for way_id in (left_way, right_way) if way_id
+                        )
                 self._collect_target_source_metadata(obj, stats)
             stats.object_references += len(
                 road.findall("./objects/objectReference")

@@ -1499,6 +1499,11 @@ def _add_topology_edge(
 def _target_source_key_adjacency_edges(
     lanelet_details: Sequence[Dict[str, object]], tolerance_m: float = 1.0
 ) -> set:
+    by_id: Dict[str, Dict[str, object]] = {
+        str(detail.get("lanelet_id", "")): detail
+        for detail in lanelet_details
+        if detail.get("lanelet_id")
+    }
     starts: Dict[str, List[Dict[str, object]]] = {}
     starts_by_boundary_node: Dict[str, List[Dict[str, object]]] = {}
     spatial_starts: Dict[Tuple[int, int], List[Dict[str, object]]] = {}
@@ -1529,50 +1534,53 @@ def _target_source_key_adjacency_edges(
 
         end_key = str(detail.get("end_key", ""))
         end_point = _tuple_point(detail.get("center_end_xy"))
-        if not end_key and end_point is None:
-            continue
         if not from_source_keys:
             continue
 
         candidates: Dict[str, Dict[str, object]] = {}
-        for next_detail in starts.get(end_key, []):
-            candidates[str(next_detail.get("lanelet_id", id(next_detail)))] = next_detail
-        for node_id in set(end_key.split("|")) if end_key else set():
-            for next_detail in starts_by_boundary_node.get(node_id, []):
+        for succ_id in detail.get("successor_ids", []) or []:
+            succ_detail = by_id.get(str(succ_id))
+            if succ_detail is not None:
+                candidates[str(succ_detail.get("lanelet_id", id(succ_detail)))] = succ_detail
+        if end_key or end_point is not None:
+            for next_detail in starts.get(end_key, []):
                 candidates[str(next_detail.get("lanelet_id", id(next_detail)))] = next_detail
-        if end_point is not None:
-            end_bucket = _spatial_bucket(end_point, tolerance_m)
-            for dx in (-1, 0, 1):
-                for dy in (-1, 0, 1):
-                    for next_detail in spatial_starts.get(
-                        (end_bucket[0] + dx, end_bucket[1] + dy), []
-                    ):
-                        start_point = _tuple_point(
-                            next_detail.get("center_start_xy")
-                        )
-                        gap = (
-                            math.dist(end_point, start_point)
-                            if start_point is not None
-                            else float("inf")
-                        )
-                        next_start_key = str(next_detail.get("start_key", ""))
-                        if (
-                            gap <= tolerance_m
-                            and (
-                                gap <= 0.5
-                                or (
-                                    end_key
-                                    and next_start_key
-                                    and bool(
-                                        set(end_key.split("|"))
-                                        & set(next_start_key.split("|"))
+            for node_id in set(end_key.split("|")) if end_key else set():
+                for next_detail in starts_by_boundary_node.get(node_id, []):
+                    candidates[str(next_detail.get("lanelet_id", id(next_detail)))] = next_detail
+            if end_point is not None:
+                end_bucket = _spatial_bucket(end_point, tolerance_m)
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for next_detail in spatial_starts.get(
+                            (end_bucket[0] + dx, end_bucket[1] + dy), []
+                        ):
+                            start_point = _tuple_point(
+                                next_detail.get("center_start_xy")
+                            )
+                            gap = (
+                                math.dist(end_point, start_point)
+                                if start_point is not None
+                                else float("inf")
+                            )
+                            next_start_key = str(next_detail.get("start_key", ""))
+                            if (
+                                gap <= tolerance_m
+                                and (
+                                    gap <= 0.5
+                                    or (
+                                        end_key
+                                        and next_start_key
+                                        and bool(
+                                            set(end_key.split("|"))
+                                            & set(next_start_key.split("|"))
+                                        )
                                     )
                                 )
-                            )
-                        ):
-                            candidates[
-                                str(next_detail.get("lanelet_id", id(next_detail)))
-                            ] = next_detail
+                            ):
+                                candidates[
+                                    str(next_detail.get("lanelet_id", id(next_detail)))
+                                ] = next_detail
 
         for next_detail in candidates.values():
             to_source_keys = [
@@ -2942,6 +2950,13 @@ def _lanelet_detail(
     members = relation.findall("member")
     left_way = next((member.get("ref", "") for member in members if member.get("role") == "left"), "")
     right_way = next((member.get("ref", "") for member in members if member.get("role") == "right"), "")
+    successor_ids = [
+        member.get("ref", "")
+        for member in members
+        if member.get("type") == "relation"
+        and member.get("role") == "successor"
+        and member.get("ref")
+    ]
     issues: List[str] = []
     if not left_way:
         issues.append("missing left boundary")
@@ -3033,6 +3048,7 @@ def _lanelet_detail(
         "lanelet_id": lanelet_id,
         "left_way": left_way,
         "right_way": right_way,
+        "successor_ids": successor_ids,
         "left_nodes": len(left_nodes),
         "right_nodes": len(right_nodes),
         "approx_length": round((left_length + right_length) / 2.0, 3),

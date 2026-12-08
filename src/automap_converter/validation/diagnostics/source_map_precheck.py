@@ -320,6 +320,35 @@ def _apply_opendrive_repair_rules(
             )
         )
 
+    dangling_links = _prune_dangling_opendrive_road_links(root)
+    if dangling_links:
+        changed = True
+        records.append(
+            _record(
+                "source-opendrive-dangling-road-link",
+                "WARN",
+                f"Removed {dangling_links} dangling OpenDRIVE road link references pointing to non-existent road/junction ids.",
+                "Source OpenDRIVE maps cropped from larger networks may retain external predecessor/successor references.",
+            )
+        )
+
+    repaired_lanelinks, pruned_lanelinks = _repair_opendrive_junction_lanelinks(root)
+    if repaired_lanelinks or pruned_lanelinks:
+        changed = True
+        parts = []
+        if repaired_lanelinks:
+            parts.append(f"repaired {repaired_lanelinks} swapped from/to junction laneLink(s)")
+        if pruned_lanelinks:
+            parts.append(f"removed {pruned_lanelinks} unresolvable junction laneLink(s)")
+        records.append(
+            _record(
+                "source-opendrive-junction-lanelink-repair",
+                "WARN",
+                f"Normalized OpenDRIVE junction laneLinks: {'; '.join(parts)}.",
+                "Ensures junction connection laneLink endpoints resolve to concrete lanes on incomingRoad and connectingRoad.",
+            )
+        )
+
     return changed, records
 
 
@@ -654,6 +683,83 @@ def _drop_invalid_crosswalk_objects(root: etree._Element) -> int:
             parent.remove(obj)
             removed += 1
     return removed
+
+
+def _prune_dangling_opendrive_road_links(root: etree._Element) -> int:
+    road_ids = {road.get("id", "") for road in root.findall("road") if road.get("id")}
+    junction_ids = {j.get("id", "") for j in root.findall("junction") if j.get("id")}
+    removed = 0
+    for road in root.findall("road"):
+        link = road.find("link")
+        if link is None:
+            continue
+        for child in list(link):
+            if child.tag not in {"predecessor", "successor"}:
+                continue
+            elem_type = child.get("elementType", "road")
+            elem_id = child.get("elementId", "")
+            if elem_type == "road" and elem_id not in road_ids:
+                link.remove(child)
+                removed += 1
+            elif elem_type == "junction" and elem_id not in junction_ids:
+                link.remove(child)
+                removed += 1
+    return removed
+
+
+def _road_lane_ids_by_contact(road: etree._Element) -> Tuple[set[str], set[str], set[str]]:
+    sections = road.findall("./lanes/laneSection")
+    all_lanes = {
+        lane.get("id", "")
+        for lane in road.findall("./lanes/laneSection/*/lane")
+        if lane.get("id") and lane.get("id") != "0"
+    }
+    if not sections:
+        return set(), set(), set()
+    start_lanes = {
+        lane.get("id", "")
+        for lane in sections[0].findall("./*/lane")
+        if lane.get("id") and lane.get("id") != "0"
+    }
+    end_lanes = {
+        lane.get("id", "")
+        for lane in sections[-1].findall("./*/lane")
+        if lane.get("id") and lane.get("id") != "0"
+    }
+    return start_lanes, end_lanes, all_lanes
+
+
+def _repair_opendrive_junction_lanelinks(root: etree._Element) -> Tuple[int, int]:
+    roads_by_id = {road.get("id", ""): road for road in root.findall("road") if road.get("id")}
+    road_lanes = {rid: _road_lane_ids_by_contact(road) for rid, road in roads_by_id.items()}
+    repaired = 0
+    pruned = 0
+    for junction in root.findall("junction"):
+        for conn in list(junction.findall("connection")):
+            inc_id = conn.get("incomingRoad", "")
+            conn_id = conn.get("connectingRoad", "")
+            if inc_id not in road_lanes or conn_id not in road_lanes:
+                junction.remove(conn)
+                pruned += max(1, len(conn.findall("laneLink")))
+                continue
+            _, _, inc_all = road_lanes[inc_id]
+            conn_start, conn_end, conn_all = road_lanes[conn_id]
+            contact = conn.get("contactPoint", "start")
+            conn_contact = conn_end if contact == "end" else conn_start
+            target_pool = conn_contact or conn_all
+            for ll in list(conn.findall("laneLink")):
+                from_id = ll.get("from", "")
+                to_id = ll.get("to", "")
+                if from_id in inc_all and to_id in target_pool:
+                    continue
+                if to_id in inc_all and from_id in target_pool:
+                    ll.set("from", to_id)
+                    ll.set("to", from_id)
+                    repaired += 1
+                else:
+                    conn.remove(ll)
+                    pruned += 1
+    return repaired, pruned
 
 
 def _add_userdata(parent: etree._Element, code: str, value: str) -> None:
